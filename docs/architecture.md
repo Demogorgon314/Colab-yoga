@@ -8,6 +8,12 @@ exactly as long as it is used. LLM only: no video, image, ComfyUI or Gradio API 
 
 ## Parts (one repo)
 
+The GPU picker displays nominal VRAM and historical reference CU/h from
+`console/connection.go`; the Connection page uses the same labels. These estimates
+never replace the live billing ledger or affect the accelerator ID saved or sent
+to the bridge. A100 covers 40/80 GB because allocation can fall back from high RAM
+to standard. Provenance and update instructions are in [gpu-reference.md](gpu-reference.md).
+
 | Dir | Runs on | What |
 |---|---|---|
 | `console/` | this PC / Mac | `Colab-yoga.exe` (Windows) / `Colab-yoga.app` (macOS), Go + MyGo native UI, tray / menu-bar icon |

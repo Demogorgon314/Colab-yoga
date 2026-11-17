@@ -33,6 +33,12 @@ The console does the same with a button: its sign-in page when no account is bou
 
 ## Operate
 
+The console's GPU picker shows nominal VRAM and historical reference CU/h (one
+decimal place). These are estimates, not current account-specific quotes; use
+`auth_status` and the running ledger for actual billing. A100 may allocate 40 or
+80 GB depending on shape availability. Reference sources are documented in the
+repository's `docs/gpu-reference.md`; never allocate GPUs just to fill the picker.
+
 `<py>` is `<app>\runtime\python.exe -X utf8` on Windows or `<app>/runtime/bin/python3 -X utf8` on macOS; `<bridge>` is `<app>/bridge/colab_yoga_bridge.py`. Every bridge command prints one JSON object as its last line (read `ok` first, then the fields), with two exceptions: `wake` prints text lines (below), and `keeper` is a long-running daemon that prints JSON only when one is already running.
 
 | Want | Command (`<py> <bridge> …`) | Read |

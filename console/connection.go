@@ -7,7 +7,24 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-var gpuChoices = []string{"G4", "H100", "A100", "L4", "T4"}
+type gpuChoice struct {
+	ID, VRAM, CUPerHour string
+}
+
+// Reference observations, not live quotes. A100 may fall back from high RAM to
+// standard (80 to 40 GB); the same fallback also changes T4's rate. See docs/gpu-reference.md.
+var gpuChoices = []gpuChoice{
+	{"G4", "96 GB", "10.1"},
+	{"H100", "80 GB", "18.0"},
+	{"A100", "40/80 GB", "5.3–8.9"},
+	{"L4", "24 GB", "1.5–1.7"},
+	{"T4", "16 GB", "1.1–1.3"},
+}
+
+func (g gpuChoice) label() string {
+	return fmt.Sprintf("%s · %s 显存 · 约 %s CU/h", g.ID, g.VRAM, g.CUPerHour)
+}
+
 var idleChoices = []int{15, 30, 60, 0}
 
 // connectionPage is what is set up now and then: the runtime, where its server is, when
@@ -39,14 +56,19 @@ func (a *App) runtimeCard(c *ui.Context, p Palette) ui.Element {
 		})
 		ui.Text(c, "唤醒时申请的 GPU").FontSize(12).TextColor(p.Text3)
 		idx := 0
+		names := make([]string, len(gpuChoices))
 		for i, g := range gpuChoices {
-			if g == a.gpu {
+			names[i] = g.ID
+			if g.ID == a.gpu {
 				idx = i
 			}
 		}
-		if ui.Segmented(c, &idx, gpuChoices...).Label("GPU 型号").Changed() {
-			a.setGPU(gpuChoices[idx])
+		if ui.Segmented(c, &idx, names...).Label("GPU 型号").Changed() {
+			a.setGPU(gpuChoices[idx].ID)
 		}
+		ui.Text(c, gpuChoices[idx].label()).FontSize(13).TextColor(p.Text2)
+		ui.Text(c, "参考费率会随账号、规格和时间变化，以运行后的算力账单为准；可用显存略低于标称容量。").
+			FontSize(12).TextColor(p.Text3)
 		ui.Row(c).Gap(8).Wrap().Children(func() {
 			label := "唤醒实例并部署"
 			if a.waking {

@@ -19,6 +19,7 @@ The model runtime itself (`colab_kernel` startup script, model catalog, Chinese 
 ## Implemented features
 
 - GPU and models: wake, load and switch models, extend, release, independent keepalive, and idle shutdown.
+- GPU selection: the top-bar picker shows VRAM and estimated CU/h for every choice; Connection shows the selected specification. Actual billing comes from the running account ledger. See [GPU reference and sources](docs/gpu-reference.md).
 - Status and usage: balance, burn rate, VRAM, inference slots, and connectivity for web chat, API, Magpie, and local MCP.
 - Local MCP: automatic start on wake, recovery checks every 60 seconds while a GPU session is active, and safe shutdown when the last session ends.
 - Manual fallback: the MCP card's **Start** button also works with no GPU. It runs in the background, prevents duplicate clicks, and shows failures with a retry action, using the existing components and motion.

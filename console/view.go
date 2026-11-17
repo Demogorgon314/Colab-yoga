@@ -199,10 +199,10 @@ func (a *App) wakeSlot(c *ui.Context, p Palette) {
 			// Filled only as the next step: a model already answering on the tailnet makes
 			// the chat the next step and this a plain button.
 			_, _, online := a.servedModel()
-			splitButton(c.Key("wake"), p, "唤醒 "+a.gpu, "选择 GPU 型号", "选择唤醒时申请的 GPU 型号", !online, off, a.wake, func(m *ui.Menu) {
+			splitButton(c.Key("wake"), p, "唤醒 "+a.gpu, "选择 GPU 型号", "选择 GPU：显存与参考 CU/h，实际费率以运行后的算力账单为准", !online, off, a.wake, func(m *ui.Menu) {
 				for _, g := range gpuChoices {
-					if m.Item(g).Radio(g == a.gpu).Chosen() {
-						a.setGPU(g)
+					if m.Item(g.label()).Radio(g.ID == a.gpu).Chosen() {
+						a.setGPU(g.ID)
 					}
 				}
 			}).Grow(1)

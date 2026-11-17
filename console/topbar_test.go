@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -206,10 +205,20 @@ func TestWakeButtonPicksTheGPU(t *testing.T) {
 	if err := tt.Click("选择 GPU 型号"); err != nil {
 		t.Fatal(err)
 	}
-	if got := tt.Menu(); !slices.Equal(got, gpuChoices) {
-		t.Fatalf("GPU menu %q, want %q", got, gpuChoices)
+	items := tt.Menu()
+	if len(items) != len(gpuChoices) {
+		t.Fatalf("GPU menu has %d choices, want %d", len(items), len(gpuChoices))
 	}
-	if err := tt.ChooseMenuItem("T4"); err != nil {
+	var t4 string
+	for _, item := range items {
+		if !strings.Contains(item, "GB 显存") || !strings.Contains(item, "约 ") || !strings.Contains(item, "CU/h") {
+			t.Errorf("GPU choice lacks memory or estimated cost: %q", item)
+		}
+		if strings.HasPrefix(item, "T4 · ") {
+			t4 = item
+		}
+	}
+	if err := tt.ChooseMenuItem(t4); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
