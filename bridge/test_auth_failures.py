@@ -17,6 +17,10 @@ from keyring.backend import KeyringBackend
 from keyring.errors import KeyringError, PasswordDeleteError
 import colab_yoga_bridge as cb
 
+# Nothing here may write to the real %LOCALAPPDATA%\Colab-yoga: a test that cares patches its own.
+_SANDBOX = tempfile.mkdtemp(prefix="colab-yoga-test-")
+cb._colab_yoga_config_dir = lambda: _SANDBOX
+
 
 class MemoryKeyring(KeyringBackend):
     """In-process keyring: no test may reach Windows Credential Manager or the macOS Keychain."""
@@ -157,6 +161,21 @@ class TokenStoreTests(unittest.TestCase):
         with mock.patch.object(cb.os, 'remove', side_effect=PermissionError('locked')):
             self.store.write('{"t": 2}')
         self.assertEqual(RING.data[KEY], '{"t": 2}')
+
+
+class OneReadTests(unittest.TestCase):
+    def test_colab_clis_client_works_with_the_token_just_checked(self):
+        RING.reset()
+        self.addCleanup(RING.reset)
+        RING.data[KEY] = json.dumps({'token': 'a', 'refresh_token': 'r', 'client_id': 'c', 'client_secret': 's',
+                                     'expiry': '2099-01-01T00:00:00Z'})
+        read = []
+        with mock.patch.object(cb, 'TOKEN_STORE', cb.TokenStore()), mock.patch.object(cb, '_CHECKED_CREDS', None), \
+                mock.patch.object(RING, 'get_password', lambda *key: read.append(key) or RING.data[KEY]):
+            self.assertTrue(cb._has_valid_token())
+            self.assertIs(cb.state.client.session.credentials, cb._CHECKED_CREDS)
+        self.assertEqual(read, [KEY])
+        cb._reset_state_cache()
 
 
 class KeyringFailureCommandTests(unittest.TestCase):

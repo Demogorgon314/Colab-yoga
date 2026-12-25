@@ -2,7 +2,7 @@
 """
 Builds the release package: a zip that runs from wherever it is unpacked, no installer.
 
-  Colab-yoga-<version>-windows-amd64.zip
+  Colab-yoga-<version>-mygo-windows-amd64.zip
     Colab-yoga/
       Colab-yoga.exe
       runtime/            CPython embeddable (pinned and hash-checked by install.py)
@@ -24,6 +24,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import platform
@@ -40,6 +41,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import install  # noqa: E402
 
 ROOT_NAME = "Colab-yoga"
+# Which interface the package holds, in its name: a trial of another one goes by its own. The
+# version itself stays a plain x.y.z, the only kind an installed console's update check reads.
+EDITION = "mygo"
 
 # Never in a package, wherever they sit in the tree.
 FORBIDDEN_NAMES = {
@@ -48,6 +52,7 @@ FORBIDDEN_NAMES = {
     "keeper.json",
     "install.json",
     "local_mcp_bridge.json",
+    "hotswap.json",
 }
 FORBIDDEN_PATTERNS = (
     re.compile(r"(^|/)\.env($|\.)", re.I),
@@ -71,7 +76,7 @@ SECRET_RES = (
 PEM_RE = re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----\s*[A-Za-z0-9+/=\s]{80,}")
 
 README = """\
-Colab-yoga {version} (Windows x64, no installer)
+Colab-yoga {version} · MyGo (Windows x64, no installer)
 
 Run Colab-yoga.exe. Everything it needs is in this folder: the exe, runtime\\ (Python),
 site-packages\\, bridge\\ and server\\. Move or copy the whole folder anywhere; do not
@@ -88,7 +93,7 @@ move the exe out of it.
   agent how to bind, wake, check and release, and references\\api.md has the server API.
 - Delete the folder to uninstall; delete %LOCALAPPDATA%\\Colab-yoga to forget settings.
 
-Colab-yoga {version}（Windows x64，免安装）
+Colab-yoga {version} · MyGo（Windows x64，免安装）
 
 运行 Colab-yoga.exe 即可，所需的 Python 运行时、依赖、bridge 和 server 都在这个文件夹里。
 整个文件夹可以放到任何位置，但不要把 exe 单独拿出去。
@@ -109,7 +114,7 @@ License / 许可: Apache License 2.0 (LICENSE, NOTICE)
 """
 
 README_MACOS = """\
-Colab-yoga {version} (macOS Apple Silicon arm64, no installer)
+Colab-yoga {version} · MyGo (macOS Apple Silicon arm64, no installer)
 
 Open Colab-yoga.app. Everything it needs is in this folder: Colab-yoga.app, runtime/ (Python),
 site-packages/, bridge/ and server/. Move or copy the whole folder anywhere; do not move
@@ -129,7 +134,7 @@ Colab-yoga.app out of this folder on its own.
   the agent's skills directory, e.g. ~/.claude/skills/ or ~/.agents/skills/.
 - Delete the folder to uninstall; delete ~/Library/Application Support/Colab-yoga to forget settings.
 
-Colab-yoga {version}（macOS Apple Silicon arm64，免安装）
+Colab-yoga {version} · MyGo（macOS Apple Silicon arm64，免安装）
 
 双击打开 Colab-yoga.app 即可，所需的 Python 运行时、依赖、bridge 和 server 都在这个文件夹里。
 整个文件夹可以放到任何位置，但不要把 Colab-yoga.app 单独拖出这个文件夹。
@@ -168,8 +173,15 @@ def forbidden(rel: str) -> str | None:
 
 def stage(paths: install.InstallPaths, exe: Path, embed_zip: str | None, version: str) -> Path:
     """Lay out the package in the sandbox install dir and return it."""
-    install.ensure_runtime(paths, False, embed_zip)
-    install.ensure_site_packages(paths, False)
+    if install.find_pip_python(None) is not None:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_rt = pool.submit(install.ensure_runtime, paths, False, embed_zip)
+            f_sp = pool.submit(install.ensure_site_packages, paths, False, capture=True)
+            f_rt.result()
+            f_sp.result()
+    else:
+        install.ensure_runtime(paths, False, embed_zip)
+        install.ensure_site_packages(paths, False)
     install.layout_install_dir(paths, exe, False, write_bytecode=False)
     target = paths.target_install
     readme_tpl = README_MACOS if sys.platform == "darwin" else README
@@ -189,15 +201,31 @@ def stage(paths: install.InstallPaths, exe: Path, embed_zip: str | None, version
     return target
 
 
+def _skip_site_packages_entry(rel_parts: tuple[str, ...], *, is_dir: bool) -> bool:
+    """Drop test suites and typing stubs under site-packages/ from the release zip.
+    *.dist-info metadata is always preserved (lock checks and keyring entry points rely on it)."""
+    if len(rel_parts) < 2 or rel_parts[0] != "site-packages":
+        return False
+    if any(p.endswith(".dist-info") for p in rel_parts[1:]):
+        return False
+    name = rel_parts[-1]
+    if is_dir:
+        return name in ("test", "tests")
+    return name.endswith(".pyi") or name == "py.typed"
+
+
 def zip_tree(src: Path, dest: Path) -> list[str]:
-    """Zip src as ROOT_NAME/..., skipping caches and bytecode while preserving POSIX symlinks
-    and executable permissions. Returns the entry names."""
+    """Zip src as ROOT_NAME/..., skipping caches, bytecode, and site-packages test/stub files
+    while preserving *.dist-info, POSIX symlinks, and executable permissions. Returns the entry names."""
     entries: list[Path] = []
     for root, dirs, files in os.walk(src, followlinks=False):
         root_p = Path(root)
+        rel_root = root_p.relative_to(src).parts
         kept_dirs: list[str] = []
         for d in sorted(dirs):
             if d == "__pycache__":
+                continue
+            if _skip_site_packages_entry((*rel_root, d), is_dir=True):
                 continue
             dp = root_p / d
             if dp.is_symlink():
@@ -207,6 +235,8 @@ def zip_tree(src: Path, dest: Path) -> list[str]:
         dirs[:] = kept_dirs
         for fn in sorted(files):
             if fn.endswith((".pyc", ".pyo")):
+                continue
+            if _skip_site_packages_entry((*rel_root, fn), is_dir=False):
                 continue
             entries.append(root_p / fn)
     entries.sort(key=lambda p: p.relative_to(src).as_posix())
@@ -279,7 +309,7 @@ def main(argv=None) -> int:
             raise SystemExit(f"no {want} to package (Go missing? pass --exe)")
         staged = stage(paths, exe, args.embed_zip, version)
         plat_tag = f"darwin-{platform.machine()}" if sys.platform == "darwin" else "windows-amd64"
-        zip_path = out / f"Colab-yoga-{version}-{plat_tag}.zip"
+        zip_path = out / f"Colab-yoga-{version}-{EDITION}-{plat_tag}.zip"
         if zip_path.exists():
             zip_path.unlink()
         names = zip_tree(staged, zip_path)

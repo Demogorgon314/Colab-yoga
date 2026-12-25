@@ -6,7 +6,9 @@ runner boot, an idle watchdog that releases the runtime, and the detached MCP fo
 Conversations never pass through here; web, Magpie and MCP reach llama-server directly.
 """
 import ctypes
+import gzip
 import inspect
+import hashlib
 import json
 import os
 import re
@@ -18,13 +20,16 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
+import urllib.error
 import urllib.request
 from collections import deque
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from enum import Enum
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
-from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
 SERVER_VERSION = "1.4.0"
@@ -41,6 +46,34 @@ CLOUDFLARED_DOWNLOAD_URL = "https://github.com/cloudflare/cloudflared/releases/l
 BOOT_TIME = time.time()
 LAST_ACTIVE_TIME = time.time()
 IDLE_TIMEOUT_MINUTES = 30  # 0 turns the auto-release off
+IDLE_FILE = "/content/colab_yoga_idle"  # what it is set to, so that a server started anew keeps to it
+
+
+def write_json(path: str, value: Any) -> None:
+    """Replace the file whole: whoever reads it meanwhile gets the old one or the new one."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(value, f)
+    os.replace(tmp, path)
+
+
+def load_idle_setting() -> None:
+    global IDLE_TIMEOUT_MINUTES
+    try:
+        with open(IDLE_FILE, "r", encoding="utf-8") as f:
+            IDLE_TIMEOUT_MINUTES = max(0, int(f.read().strip()))
+    except (OSError, ValueError):
+        pass
+
+
+def save_idle_setting() -> None:
+    try:
+        with open(IDLE_FILE, "w", encoding="utf-8") as f:
+            f.write(str(IDLE_TIMEOUT_MINUTES))
+    except OSError:
+        pass
+
+
 CONTEXT_LENGTH = 262144  # what the console asked for (the runner scripts fix 256K per slot)
 
 # Control API bearer token (see docs/architecture.md, "Control token"). The wake uploads it to
@@ -116,6 +149,23 @@ def runner_alias_to_id() -> Dict[str, str]:
     return mapping
 
 
+_RUNNERS_SHA_MEMO: Dict[str, Any] = {"sig": None, "sha": ""}
+
+
+def runners_sha() -> str:
+    """Names the model list this server loads from, so that the console sees when the PC has
+    another one. "" without a file."""
+    try:
+        st = os.stat(RUNNERS_FILE)
+        sig = (RUNNERS_FILE, st.st_mtime_ns, st.st_size)
+        if _RUNNERS_SHA_MEMO["sig"] != sig:
+            with open(RUNNERS_FILE, "rb") as f:
+                _RUNNERS_SHA_MEMO.update(sha=hashlib.sha256(f.read()).hexdigest()[:16], sig=sig)
+    except OSError:
+        _RUNNERS_SHA_MEMO.update(sig=None, sha="")
+    return _RUNNERS_SHA_MEMO["sha"]
+
+
 def model_display_name(model_id: str) -> str:
     """The runner's own `name`, else its alias, else the id."""
     aliases = runner_alias_to_id()
@@ -144,6 +194,7 @@ class _TTLCell:
         self._lock = threading.Lock()
         self._started = 0  # computations begun so far; orders force requests against runs
         self._entry: Optional[Tuple[float, int, Any]] = None  # (clock at start, run number, value)
+        self._refreshing = False
 
     def get(self, compute: Callable[[], Any], force: bool = False) -> Any:
         seen = self._started
@@ -159,6 +210,26 @@ class _TTLCell:
             value = compute()
             self._entry = (started, self._started, value)
             return value
+
+    def refresh_soon(self, compute: Callable[[], Any]) -> None:
+        """Have an expired value computed in the background, one computation at a time, and
+        return at once: for callers that rather show the last value than wait for the next."""
+        entry = self._entry
+        if self._refreshing or (entry is not None and _mono() - entry[0] < self.ttl):
+            return
+        self._refreshing = True
+
+        def run() -> None:
+            try:
+                self.get(compute)
+            finally:
+                self._refreshing = False
+
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except BaseException:
+            self._refreshing = False
+            raise
 
     def invalidate(self) -> None:
         self._entry = None
@@ -292,6 +363,70 @@ def _runtime_uptime_seconds(app_log: str = APP_LOG) -> int:
     if ts is not None and ts <= now:
         return int(max(now - ts, now - BOOT_TIME))
     return int(now - BOOT_TIME)
+
+
+# ==============================================================================
+# What the runtime's time went to: inference, loading a model, or nothing
+# ==============================================================================
+USE_FILE = "/content/colab_yoga_use.json"  # the keeper reads it too: exactly the three counters
+USE_KEYS = ("busy_s", "loading_s", "idle_s")
+USE_MAX_STEP_S = 30.0  # what one sample may stand for, however late it comes
+USE_SAVE_S = 30.0
+
+
+class UseMeter:
+    """Seconds of this runtime by what it did. Only the watchdog counts; status reads."""
+
+    def __init__(self) -> None:
+        self._seconds: Dict[str, float] = dict.fromkeys(USE_KEYS, 0.0)
+        self._counted_at = 0.0
+        self._saved_at = 0.0
+        self._last_key = ""
+
+    def start(self, uptime_s: int) -> None:
+        """Go on from the file. Without one this is the first count of this runtime, and the
+        time since its assignment went into getting it ready."""
+        self._counted_at = _mono()
+        try:
+            self._seconds = self._read()
+            return
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as e:
+            print(f"[用时统计] {USE_FILE} 读不出来，重新开始累计: {e}", flush=True)
+        self._seconds = {**dict.fromkeys(USE_KEYS, 0.0), "loading_s": float(uptime_s)}
+        self._save()
+
+    def count(self, key: str) -> None:
+        """The time since the last count went to `key`."""
+        now = _mono()
+        self._seconds[key] += min(now - self._counted_at, USE_MAX_STEP_S)
+        self._counted_at = now
+        if key != self._last_key or now - self._saved_at >= USE_SAVE_S:
+            self._last_key = key
+            self._save()
+
+    def snapshot(self) -> Dict[str, int]:
+        return {key: int(self._seconds[key]) for key in USE_KEYS}
+
+    @staticmethod
+    def _read() -> Dict[str, float]:
+        with open(USE_FILE, "r", encoding="utf-8") as f:
+            got = json.load(f)
+        if not (isinstance(got, dict) and set(got) == set(USE_KEYS)
+                and all(type(v) is int and v >= 0 for v in got.values())):
+            raise ValueError("内容不是三项非负整数秒")
+        return {key: float(got[key]) for key in USE_KEYS}
+
+    def _save(self) -> None:
+        self._saved_at = _mono()  # also after a failure: the next try comes with the next save
+        try:
+            write_json(USE_FILE, self.snapshot())
+        except OSError as e:
+            print(f"[用时统计] 写不了 {USE_FILE}: {e}", flush=True)
+
+
+_USE = UseMeter()
 
 
 def estimate_cu_burn_rate(gpu_name: str) -> float:
@@ -573,29 +708,75 @@ _ALIAS_MEMO: Tuple[float, str] = (0.0, "")  # (when /v1/models last answered, al
 _ALIAS_RECHECK_S = 10.0
 
 
-def _probe_kernel_llama_8081() -> Optional[Dict[str, Any]]:
-    """Is the colab_kernel llama-server up on :8081, and which model does it serve?
+class LlmState(str, Enum):
+    """`llm_server.state` in the status."""
 
-    /health is asked every time; the alias from /v1/models is re-read only every
-    _ALIAS_RECHECK_S while /health keeps answering. Swapping models goes through a stop and
-    a start, which /health sees, and load/unload in this server forget the memo."""
-    global _ALIAS_MEMO
-    opener = _local_opener()
+    OFF = "off"
+    STARTING = "starting"
+    READY = "ready"
+    STUCK = "stuck"
+
+
+class Answer(Enum):
+    """What :8081 said to one GET /health."""
+
+    READY = "ready"
+    LOADING = "loading"  # 503
+    SILENT = "silent"  # nothing within the timeout
+    NONE = "none"  # refused, or something that serves no model
+
+
+class Probe(NamedTuple):
+    answer: Answer
+    served_alias: str = ""
+    model_id: str = ""
+
+    @property
+    def mode_label(self) -> str:
+        return f"{self.served_alias or '未知模型'} · 256K (:8081)"
+
+
+HEALTH_TIMEOUT_S = 1.2
+SLOTS_TIMEOUT_S = 2.0
+
+
+def _ask_8081_health() -> Answer:
+    """Strata's HTTP shell answers 200 with loaded=false while its engine is unloaded or crashed."""
     try:
-        with opener.open("http://127.0.0.1:8081/health", timeout=1.2) as h_resp:
-            if h_resp.status != 200:
-                _ALIAS_MEMO = (0.0, "")
-                return None
-    except Exception:
+        with _local_opener().open("http://127.0.0.1:8081/health", timeout=HEALTH_TIMEOUT_S) as resp:
+            if resp.status != 200:
+                return Answer.NONE
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        e.close()
+        return Answer.LOADING if e.code == 503 else Answer.NONE
+    except Exception as e:  # a timeout comes bare from a read, and wrapped in a URLError from a connect
+        return Answer.SILENT if isinstance(getattr(e, "reason", e), TimeoutError) else Answer.NONE
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return Answer.READY
+    return Answer.NONE if isinstance(body, dict) and body.get("loaded") is False else Answer.READY
+
+
+def _probe_kernel_llama_8081() -> Probe:
+    """Is the colab_kernel inference server (llama-server or Strata) up on :8081, and which model does it serve?
+
+    /health is asked every time; the alias from /v1/models is re-read only every _ALIAS_RECHECK_S
+    while /health keeps answering. Swapping models goes through a stop and a start, which /health
+    sees, and load/unload in this server forget the memo. Neither request runs inference."""
+    global _ALIAS_MEMO
+    answer = _ask_8081_health()
+    if answer is not Answer.READY:
         _ALIAS_MEMO = (0.0, "")
-        return None
+        return Probe(answer)
     memo_at, memo_alias = _ALIAS_MEMO
     if memo_alias and _mono() - memo_at < _ALIAS_RECHECK_S:
         alias = memo_alias
     else:
         alias = ""
         try:
-            with opener.open(_llama_8081_request("http://127.0.0.1:8081/v1/models"), timeout=1.5) as m_resp:
+            with _local_opener().open(_llama_8081_request("http://127.0.0.1:8081/v1/models"), timeout=1.5) as m_resp:
                 data = json.loads(m_resp.read().decode("utf-8", errors="replace")).get("data") or []
                 if data and data[0].get("id"):
                     alias = str(data[0]["id"])
@@ -604,18 +785,57 @@ def _probe_kernel_llama_8081() -> Optional[Dict[str, Any]]:
             pass
     # An alias that is not in the runners file stays unknown ("" model_id): never a guess at
     # one of the known models, which would make a load of that model look already done.
-    return {
-        "model_id": runner_alias_to_id().get(alias, ""),
-        "served_alias": alias,
-        "mode_label": f"{alias or '未知模型'} · 256K (:8081)",
-    }
+    return Probe(answer, alias, runner_alias_to_id().get(alias, ""))
+
+
+LLM_PGID_FILE = "/content/.llm_8081.pgid"
+PROC_DIR = "/proc"
+
+
+def _llm_8081_pgid() -> int:
+    """The process group the runner recorded for its server, 0 without one."""
+    try:
+        with open(LLM_PGID_FILE, "r", encoding="utf-8") as f:
+            pgid = int(f.read().strip())
+    except (OSError, ValueError):
+        return 0
+    return pgid if pgid > 1 and hasattr(os, "getpgrp") and pgid != os.getpgrp() else 0
+
+
+def _is_llm_8081(argv: List[str]) -> bool:
+    name = os.path.basename(argv[0])
+    return ((name == "llama-server" and "8081" in argv) or (name == "strata" and "--pack" in argv)
+            or ("8081" in argv and any(arg.endswith("serve/server.py") for arg in argv)))
+
+
+def _llm_8081_pids() -> List[int]:
+    """The processes behind :8081: the recorded group, and what else looks like an inference
+    server of it. One that has exited but was not reaped yet does not count."""
+    pgid, pids = _llm_8081_pgid(), []
+    try:
+        names = os.listdir(PROC_DIR)
+    except OSError:
+        return []  # no Linux: only in tests
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"{PROC_DIR}/{name}/stat", "r", encoding="utf-8", errors="replace") as f:
+                state, _, group = f.read().rpartition(")")[2].split()[:3]
+            with open(f"{PROC_DIR}/{name}/cmdline", "rb") as f:
+                argv = f.read().decode("utf-8", errors="replace").split("\0")
+        except (OSError, ValueError):
+            continue  # it ended meanwhile
+        if state not in ("Z", "X") and ((pgid and int(group) == pgid) or _is_llm_8081(argv)):
+            pids.append(int(name))
+    return pids
 
 
 # Live :8081 activity. Web UI / Magpie / MCP traffic reaches llama-server over Tailscale
 # and never passes through this server, so the idle watchdog has to sample /slots itself
 # (same rule as colab-gpu-llm-service's colab_keepalive.py).
 LLM_8081_STATE: Dict[str, Any] = {
-    "online": False,
+    "state": LlmState.OFF,  # as of the last probe; llm_state() is what to show
     "alias": "",
     "model_id": "",
     "slots_total": 0,
@@ -655,25 +875,55 @@ def _slot_decoded(slot: Dict[str, Any]) -> int:
     return int(v) if isinstance(v, (int, float)) else 0
 
 
+def _is_strata_slots(slots: List[Any]) -> bool:
+    """True when /slots matches Strata's shape (n_prompt_tokens present, no n_past or id_task)."""
+    return bool(slots) and all(
+        isinstance(s, dict) and "n_prompt_tokens" in s and "n_past" not in s and "id_task" not in s
+        for s in slots
+    )
+
+
+def _sample_strata_v1_status() -> Tuple[bool, List[str]]:
+    """Best-effort read of Strata's GET /v1/status activity counters (ignored on llama.cpp / errors)."""
+    try:
+        with _local_opener().open("http://127.0.0.1:8081/v1/status", timeout=1.5) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return False, []
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return False, []
+    if not isinstance(data, dict):
+        return False, []
+    act = data.get("activity")
+    if not isinstance(act, dict):
+        return False, []
+    in_flight = bool((act.get("in_flight") or 0) > 0)
+    stamps: List[str] = []
+    if isinstance(act.get("requests"), (int, float)):
+        stamps.append("req:" + str(int(act["requests"])))
+    if act.get("last_request_at") not in (None, ""):
+        stamps.append("at:" + str(act["last_request_at"]))
+    return in_flight, stamps
+
+
 def _sample_llama_8081_slots() -> bool:
-    """Sample :8081 /slots. True when it shows inference since the previous sample: a busy
-    slot, a moved token counter, a changed last-request stamp, or the first answer after
-    the server appears. Also computes live decode/prefill tok/s, concurrency phase,
-    speculative mode, active context usage and KV cache hit rate."""
+    """Sample :8081 /slots (and Strata /v1/status when /slots lacks per-request stamps). True when
+    it shows inference since the previous sample: a busy slot, a moved token counter, a changed
+    request stamp, or the first answer after the server appears. Also computes live decode/prefill
+    tok/s, concurrency phase, speculative mode, active context usage and KV cache hit rate."""
     global _LLM_8081_FINGERPRINT
     with _SLOTS_SAMPLE_LOCK:
         now = time.time()
         mono_now = _mono()
         LLM_8081_STATE["checked_ts"] = now
         try:
-            with _local_opener().open(_llama_8081_request("http://127.0.0.1:8081/slots"), timeout=2.0) as resp:
+            with _local_opener().open(_llama_8081_request("http://127.0.0.1:8081/slots"), timeout=SLOTS_TIMEOUT_S) as resp:
                 slots = json.loads(resp.read().decode("utf-8", errors="replace"))
         except Exception:
             # Keep the last fingerprint: a flapping :8081 must not count as activity on every
             # recovery and hold the VM past the idle limit.
             _SLOT_PREV_SAMPLES.clear()
             LLM_8081_STATE.update(
-                online=False,
                 slots_total=0,
                 slots_busy=0,
                 decode_tps=0.0,
@@ -767,6 +1017,12 @@ def _sample_llama_8081_slots() -> bool:
             if old_id not in seen_slot_ids:
                 _SLOT_PREV_SAMPLES.pop(old_id, None)
 
+        if _is_strata_slots(slots):
+            st_busy, st_stamps = _sample_strata_v1_status()
+            if st_busy and busy == 0:
+                busy = 1
+            stamps.extend(st_stamps)
+
         fp = (tokens, tuple(stamps))
         active = busy > 0 or _LLM_8081_FINGERPRINT is None or fp != _LLM_8081_FINGERPRINT
         _LLM_8081_FINGERPRINT = fp
@@ -794,7 +1050,6 @@ def _sample_llama_8081_slots() -> bool:
             cache_hit = round(min(100.0, max(0.0, prompt_cache_sum * 100.0 / prompt_total_sum)), 1)
 
         LLM_8081_STATE.update(
-            online=True,
             slots_total=len(slots),
             slots_busy=busy,
             n_ctx_per_slot=n_ctx,
@@ -816,7 +1071,7 @@ def _slots_telemetry_loop() -> None:
     while True:
         interval = 1.0 if LLM_8081_STATE.get("slots_busy", 0) > 0 else 2.5
         time.sleep(interval)
-        if LLM_8081_STATE.get("online"):
+        if llm_state() is LlmState.READY:
             try:
                 if _sample_llama_8081_slots():
                     touch_activity()
@@ -828,39 +1083,57 @@ LOADED_MODEL_IDS: List[str] = []  # at most one: whatever :8081 serves, as of th
 _PROBE_CELL = _TTLCell(2.0)
 
 
-def _apply_kernel_8081_probe() -> Optional[Dict[str, Any]]:
-    k8081 = _probe_kernel_llama_8081()
-    if k8081 is None:
-        LOADED_MODEL_IDS[:] = []
+LLM_STUCK_S = 30.0  # only silence counts: during a long prompt /health still answers
+_SILENT_SINCE: Optional[float] = None
+
+
+def _state_after(answer: Answer, asked_at: float) -> LlmState:
+    """The state of :8081 once it gave this answer to a question asked at asked_at."""
+    global _SILENT_SINCE
+    if answer is not Answer.SILENT:
+        _SILENT_SINCE = None
+        return {Answer.READY: LlmState.READY, Answer.LOADING: LlmState.STARTING, Answer.NONE: LlmState.OFF}[answer]
+    if not _llm_8081_pids():
+        _SILENT_SINCE = None
+        return LlmState.OFF
+    if _SILENT_SINCE is None:
+        _SILENT_SINCE = asked_at
+    if _mono() - _SILENT_SINCE >= LLM_STUCK_S:
+        return LlmState.STUCK
+    before = LLM_8081_STATE["state"]  # too early to tell: what it was
+    return LlmState.STARTING if before is LlmState.OFF else before
+
+
+def _apply_kernel_8081_probe() -> Optional[Probe]:
+    """Probe :8081 and settle what status shows; the probe when a model serves, else None."""
+    asked_at = _mono()
+    probe = _probe_kernel_llama_8081()
+    LLM_8081_STATE["state"] = _state_after(probe.answer, asked_at)
+    if probe.answer is Answer.SILENT and LLM_8081_STATE["state"] is not LlmState.OFF:
+        return None  # which model is silent is known from before
+    if LLM_8081_STATE["state"] is LlmState.OFF:
         _SLOT_PREV_SAMPLES.clear()
         LLM_8081_STATE.update(
-            online=False, alias="", model_id="",
             decode_tps=0.0, last_decode_tps=0.0, prefill_tps=0.0,
             phase="idle", speculative=False, ctx_used_tokens=0, cache_hit_pct=-1.0,
         )
-        return None
-    if k8081["served_alias"] != LLM_8081_STATE.get("alias"):
+    elif probe.served_alias != LLM_8081_STATE.get("alias"):
         _SLOT_PREV_SAMPLES.clear()
         LLM_8081_STATE.update(
             decode_tps=0.0, last_decode_tps=0.0, prefill_tps=0.0,
             phase="idle", ctx_used_tokens=0, cache_hit_pct=-1.0,
         )
-    LLM_8081_STATE.update(online=True, alias=k8081["served_alias"], model_id=k8081["model_id"])
-    ident = k8081["model_id"] or k8081["served_alias"]  # a model outside the runners file is listed by alias
+    LLM_8081_STATE.update(alias=probe.served_alias, model_id=probe.model_id)
+    ident = probe.model_id or probe.served_alias  # a model outside the runners file is listed by alias
     LOADED_MODEL_IDS[:] = [ident] if ident else []  # one assignment: a status reader never sees it half-built
-    return k8081
+    return probe if probe.answer is Answer.READY else None
 
 
-def _sync_kernel_8081_to_loaded_runtimes() -> Optional[Dict[str, Any]]:
+def _sync_kernel_8081_to_loaded_runtimes() -> Optional[Probe]:
     """Probe :8081 now (load and unload decide on this) and refresh what status shows."""
     global _ALIAS_MEMO
     _ALIAS_MEMO = (0.0, "")
     return _PROBE_CELL.get(_apply_kernel_8081_probe, force=True)
-
-
-def _sync_kernel_8081_if_stale() -> Optional[Dict[str, Any]]:
-    """What /api/status uses: the probe result at most ~2 s old, shared by concurrent polls."""
-    return _PROBE_CELL.get(_apply_kernel_8081_probe)
 
 
 def reset_status_caches() -> None:
@@ -873,8 +1146,17 @@ def reset_status_caches() -> None:
     _RUNNER_ALIAS_MEMO.update(sig=None, map={})
 
 
+def is_loading_model() -> bool:
+    return TASK_STATE["is_downloading"] or TASK_STATE["is_loading_vram"]
+
+
+def llm_state() -> LlmState:
+    return LlmState.STARTING if is_loading_model() else LLM_8081_STATE["state"]
+
+
 def get_llm_8081_status() -> Dict[str, Any]:
-    st = dict(LLM_8081_STATE)
+    state = llm_state()
+    st = {**LLM_8081_STATE, "state": state.value, "online": state is LlmState.READY}
     last = float(st.pop("last_active_ts") or 0.0)
     st["last_active_age_s"] = int(time.time() - last) if last > 0 else -1
     st.pop("checked_ts", None)
@@ -1094,17 +1376,32 @@ def _port_listening(port: int) -> bool:
         return False
 
 
+_MCP_BRIDGE_LOCK = threading.Lock()  # the watchdog and the end of a load both look after the forwarder
+
+
 def _ensure_mcp_bridge() -> None:
     """Idempotent: make sure something listens on 127.0.0.1:<mcp_port> on this VM; if not,
-    start the forwarder as a detached process that outlives this server."""
+    start the forwarder as a detached process that outlives this server, and test it."""
     target = _kernel_mcp_target()
     if target is None:
         return
+    with _MCP_BRIDGE_LOCK:
+        started = _start_mcp_bridge_if_missing(target)
+    if started:
+        _mcp_bridge_selftest()
+
+
+def _ensure_mcp_bridge_soon() -> None:
+    """In the background: starting and testing it takes seconds, and no model waits for it."""
+    threading.Thread(target=_ensure_mcp_bridge, daemon=True).start()
+
+
+def _start_mcp_bridge_if_missing(target: Tuple[str, int, int]) -> bool:
     ip, port, socks_port = target
     if _port_listening(port):
         if not MCP_BRIDGE_STATE["listening"]:
             MCP_BRIDGE_STATE.update(listening=True, owner=MCP_BRIDGE_STATE["owner"] or "external")
-        return
+        return False
     try:
         with open(MCP_BRIDGE_PATH, "w", encoding="utf-8", newline="\n") as f:
             f.write(MCP_BRIDGE_SCRIPT)
@@ -1118,7 +1415,7 @@ def _ensure_mcp_bridge() -> None:
             )
     except Exception as e:
         MCP_BRIDGE_STATE.update(listening=False, error=str(e)[:160])
-        return
+        return False
     for _ in range(20):
         if _port_listening(port):
             break
@@ -1127,7 +1424,7 @@ def _ensure_mcp_bridge() -> None:
     MCP_BRIDGE_STATE.update(listening=ok, owner="proc" if ok else "", error="" if ok else "forwarder did not start")
     if ok:
         print(f"[MCP 桥] 已在 127.0.0.1:{port} 常驻（独立进程），经 Tailscale 转发到本机 MCP 服务", flush=True)
-        _mcp_bridge_selftest()
+    return ok
 
 
 def _mcp_bridge_selftest() -> None:
@@ -1263,14 +1560,15 @@ def _llama_8081_request(url: str) -> Any:
 def _llama_8081_has_auth() -> Optional[bool]:
     """True when the live llama-server :8081 process has an API key configured, False when
     it runs without one, None when not found or /proc is unavailable."""
-    if not os.path.isdir("/proc"):
+    if not os.path.isdir(PROC_DIR):
         return None
     try:
-        for name in os.listdir("/proc"):
+        for name in os.listdir(PROC_DIR):
             if not name.isdigit():
                 continue
             try:
-                raw_cmd = open(f"/proc/{name}/cmdline", "rb").read()
+                with open(f"{PROC_DIR}/{name}/cmdline", "rb") as f:
+                    raw_cmd = f.read()
             except OSError:
                 continue
             if b"llama-server" not in raw_cmd or b"8081" not in raw_cmd:
@@ -1279,7 +1577,8 @@ def _llama_8081_has_auth() -> Optional[bool]:
             if any(p in ("--api-key", "--api-key-file") or p.startswith("--api-key=") or p.startswith("--api-key-file=") for p in parts):
                 return True
             try:
-                raw_env = open(f"/proc/{name}/environ", "rb").read()
+                with open(f"{PROC_DIR}/{name}/environ", "rb") as f:
+                    raw_env = f.read()
                 for entry in raw_env.split(b"\x00"):
                     if entry.startswith(b"LLAMA_API_KEY=") and len(entry) > len(b"LLAMA_API_KEY="):
                         return True
@@ -1298,10 +1597,11 @@ def _pid_is_cloudflared(pid: int) -> bool:
         os.kill(pid, 0)
     except OSError:
         return False
-    cmd_path = f"/proc/{pid}/cmdline"
+    cmd_path = f"{PROC_DIR}/{pid}/cmdline"
     if os.path.exists(cmd_path):
         try:
-            raw = open(cmd_path, "rb").read()
+            with open(cmd_path, "rb") as f:
+                raw = f.read()
             if b"cloudflared" not in raw:
                 return False
         except OSError:
@@ -1490,7 +1790,18 @@ TASK_STATE: Dict[str, Any] = {
     "message": "等待检查模型状态...",
 }
 _LOAD_LOCK = threading.Lock()  # held by the worker thread for the whole boot
-_RUNNER: Dict[str, Any] = {"proc": None, "cancelled": False}
+# An unload holds this from its first look to its last word, the start of a load only while it
+# takes _LOAD_LOCK and starts the thread: so neither meets the other half done. The thread that
+# loads never takes it, since an unload waits for that thread.
+_CONTROL_LOCK = threading.Lock()
+CONTROL_WAIT_S = 10.0  # for an unload to be through, before a load is refused
+LOAD_STOP_WAIT_S = 10.0  # for a cancelled load to end
+# The boot script being waited for ("proc"), and one whose model already serves while it still
+# warms it up and gives memory back ("finishing"). Changed only under _RUNNER_LOCK, so that a
+# cancel finds the script in one of the two.
+_RUNNER: Dict[str, Any] = {"proc": None, "finishing": None, "cancelled": False}
+_RUNNER_LOCK = threading.Lock()
+_READY_BANNER = "总启动耗时"
 _PROGRESS_RE = re.compile(r"并发下载进度:\s*(\d+)%")
 
 
@@ -1504,54 +1815,258 @@ def _clamp_context_length(val: Optional[int]) -> int:
     return max(4096, min(262144, v))
 
 
+LLM_STOP_WAIT_S = 10.0  # for a server told to stop, before it is killed
+
+
+def _llm_8081_gone_within(seconds: float) -> bool:
+    deadline = _mono() + seconds
+    while _llm_8081_pids():
+        if _mono() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
 def _kill_llama_8081() -> None:
-    subprocess.run(["pkill", "-f", "llama-server.*8081"], check=False)
+    """Stop whichever inference server owns :8081 (llama-server, Strata, or its recorded process
+    group) and return once its processes are gone, and with them their VRAM and files."""
+    pgid = _llm_8081_pgid()
+    if pgid:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            pass  # gone already
+    for pattern in ("llama-server.*8081", "serve/server.py.*8081", "strata.*--pack"):
+        subprocess.run(["pkill", "-f", pattern], check=False)
+    if not _llm_8081_gone_within(LLM_STOP_WAIT_S):
+        print(f"[显存管理] :8081 上的推理服务 {LLM_STOP_WAIT_S:.0f} 秒内没有退出，强制结束", flush=True)
+        for pid in _llm_8081_pids():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass  # gone meanwhile
+        if not _llm_8081_gone_within(5.0):
+            print("[显存管理] ⚠️ 强制结束后 :8081 的进程仍在", flush=True)
+    try:
+        os.remove(LLM_PGID_FILE)
+    except OSError:
+        pass
+
+
+def _stop_script(proc: Any) -> None:
+    """End a boot script and what it started in its group (the download pool, curl). That may
+    outlive the script and hold its output open, so the group is signalled also when the script
+    itself is gone; the wait is only for the script."""
+    for sig in ("SIGTERM", "SIGKILL"):
+        try:
+            os.killpg(proc.pid, getattr(signal, sig))
+        except AttributeError:
+            proc.terminate()  # Windows: only in tests
+        except OSError:
+            pass  # gone meanwhile
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _end_what_a_dead_script_left() -> None:
+    """A script that died and left a child with its output would never end for who reads it."""
+    for proc in (_RUNNER["proc"], _RUNNER["finishing"]):
+        if proc is not None and proc.poll() is not None:
+            _stop_script(proc)
+
+
+def _stop_finishing_script() -> None:
+    with _RUNNER_LOCK:
+        proc, _RUNNER["finishing"] = _RUNNER["finishing"], None
+    if proc is not None:
+        _stop_script(proc)
+
+
+def _follow_finishing_script(proc: Any, name: str) -> None:
+    """Read on what a script says after its model serves. How it ends no longer matters to the load."""
+    if not _tailscale_disabled():
+        _ensure_mcp_bridge_soon()
+    for line in proc.stdout:
+        if line.strip():
+            print(line.rstrip("\r\n"), flush=True)
+    rc = proc.wait()
+    proc.stdout.close()
+    with _RUNNER_LOCK:
+        by_itself = _RUNNER["finishing"] is proc
+        if by_itself:
+            _RUNNER["finishing"] = None
+    if rc != 0 and by_itself:
+        print(f"⚠️ {name} 的启动脚本在收尾时出错退出 (exit={rc})，模型不受影响", flush=True)
+    # Until now the script's own MCP forwarder thread may have held the port.
+    if not _tailscale_disabled():
+        _ensure_mcp_bridge()
+
+
+# What the disk holds: slug -> {"root", "used"} of every model loaded on this runtime. In a file,
+# since the weights outlive this server, and may outlive the model's place in the runners file.
+MODELS_FILE = "/content/colab_yoga_models.json"
+RAM_DISKS = ("/dev/shm", "/var/colab")
+KEEP_FREE_BYTES = 30 * _GB  # beside its weights a boot needs room for the engine, a Strata pack and logs
+
+
+def _read_models_on_disk() -> Dict[str, Dict[str, Any]]:
+    try:
+        with open(MODELS_FILE, "r", encoding="utf-8") as f:
+            return {str(slug): {"root": str(m["root"]), "used": float(m["used"])} for slug, m in json.load(f).items()}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+        print(f"[磁盘] {MODELS_FILE} 读不出来，重新记录: {e}", flush=True)
+        return {}
+
+
+def _model_files(info: Dict[str, Any]) -> List[Tuple[str, int]]:
+    """(path, size) of a runner's files, where its boot script puts them."""
+    return [(os.path.join(info["root_dir"], f.get("local_subdir") or "", os.path.basename(f["name"])), int(f["size"]))
+            for f in info.get("files") or []]
+
+
+def _bytes_on_disk(path: str) -> int:
+    """What a file really occupies, following a link; -1 without one."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return -1
+    return st.st_blocks * 512 if hasattr(st, "st_blocks") else st.st_size
+
+
+class LoadCancelled(Exception):
+    pass
+
+
+def _stop_if_cancelled() -> None:
+    if _RUNNER["cancelled"]:
+        raise LoadCancelled
+
+
+def _delete_tree(root: str) -> None:
+    """Delete a folder, file by file: a model is tens of GB, and a cancel need not wait for all."""
+    for folder, _, names in os.walk(root):
+        for name in names:
+            _stop_if_cancelled()
+            try:
+                os.remove(os.path.join(folder, name))
+            except OSError:
+                pass  # as rmtree below
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def _drop_unfinished_files(info: Dict[str, Any]) -> int:
+    """Delete the files of a model that are not complete; the bytes it still has to download.
+
+    The boot script gives a file its full size before the first byte arrives and later takes
+    one of the right size for downloaded, so what a cancelled download leaves must go."""
+    missing = 0
+    for path, size in _model_files(info):
+        if _bytes_on_disk(path) >= size and os.path.getsize(path) == size:
+            continue
+        missing += size
+        for leftover in (os.path.realpath(path), path):  # the copy on the RAM disk, then the link to it
+            if os.path.lexists(leftover):
+                _stop_if_cancelled()
+                os.remove(leftover)
+    return missing
+
+
+def _make_room_for(target_id: str, runners: Dict[str, Any], served_id: str) -> None:
+    """Clear what the target cannot have beside it: the other models' copies on the RAM disks
+    always, their files on disk only as far as space needs it, least recently used first.
+    Raises LoadCancelled between two files once the load is cancelled.
+    A model that left the list goes too. llama-dist, the engine, moves on to the target."""
+    now = time.time()
+    models = _read_models_on_disk()
+    for slug, info in runners.items():
+        models[slug] = {"root": info["root_dir"], "used": models.get(slug, {}).get("used", 0.0)}
+    for slug in (served_id, target_id):
+        if slug in models:
+            models[slug]["used"] = now
+    target_root = models[target_id]["root"]
+    others = {slug: m for slug, m in models.items() if m["root"] != target_root}
+    for slug, m in others.items():
+        for base in RAM_DISKS:
+            _delete_tree(os.path.join(base, slug))
+        for dist_name in ("llama-dist", "strata-dist"):
+            old_dist, new_dist = os.path.join(m["root"], dist_name), os.path.join(target_root, dist_name)
+            if os.path.isdir(old_dist) and not os.path.exists(new_dist):
+                _stop_if_cancelled()
+                shutil.move(old_dist, new_dist)
+        if slug in runners:
+            _drop_unfinished_files(runners[slug])
+        else:
+            _delete_tree(m["root"])
+    missing = _drop_unfinished_files(runners[target_id])
+    for _, slug in sorted((m["used"], slug) for slug, m in others.items() if os.path.isdir(m["root"])):
+        if shutil.disk_usage(target_root).free - missing >= KEEP_FREE_BYTES:
+            break
+        print(f"[磁盘] 空间不够，删除最久没用的 {model_display_name(slug)} 的本地文件", flush=True)
+        _delete_tree(models[slug]["root"])
+    try:
+        write_json(MODELS_FILE, {slug: m for slug, m in models.items() if os.path.isdir(m["root"])})
+    except OSError as e:
+        print(f"[磁盘] 写不了 {MODELS_FILE}: {e}", flush=True)
+
+
+def _read_runners() -> Dict[str, Any]:
+    with open(RUNNERS_FILE, "r", encoding="utf-8") as rf:
+        return json.load(rf)
+
+
+def _loaded(name: str, probe: Probe) -> Tuple[bool, str]:
+    cf_cfg = load_cloudflare_config()
+    if cf_cfg["enabled"]:
+        _ensure_cloudflare_tunnel()
+        if cf_cfg["disable_tailscale"]:
+            _stop_tailscale()
+            msg = f"{name} 已装载至显存并开启 Cloudflare Tunnel ({probe.mode_label})！"
+        else:
+            _ensure_mcp_bridge_soon()
+            msg = f"{name} 已装载至显存并开启 Cloudflare Tunnel 与 Tailscale ({probe.mode_label})！"
+    else:
+        msg = f"{name} 已装载至显存并开启 Tailscale Service ({probe.mode_label})！"
+    TASK_STATE.update(progress=1.0, message=msg)
+    return True, msg
 
 
 def _run_kernel_llm_boot(target_id: str, hf_token: str = "") -> Tuple[bool, str]:
     """Run the one-click boot script exported by colab_kernel.py: parallel download, chat
-    template patch, llama-server :8081, the Tailscale Service and the local MCP forwarder."""
+    template patch, llama-server :8081, the Tailscale Service and the local MCP forwarder.
+
+    Done as soon as the script says so and :8081 serves; it may go on finishing after that."""
     if not os.path.exists(RUNNERS_FILE):
         return False, f"未找到 {RUNNERS_FILE}，请重新唤醒实例以同步脚本。"
-    with open(RUNNERS_FILE, "r", encoding="utf-8") as rf:
-        runners = json.load(rf)
+    runners = _read_runners()
     if target_id not in runners:
         return False, f"colab_kernel_runners.json 中未包含 {target_id}"
 
     info = runners[target_id]
     name = model_display_name(target_id)
-    k8081 = _probe_kernel_llama_8081()
+    was_cancelled = False, f"{name} 装载已取消。"
+    probe = _probe_kernel_llama_8081()
     cf_cfg = load_cloudflare_config()
-    if k8081 and k8081["model_id"] == target_id:
+    if probe.answer is Answer.READY and probe.model_id == target_id:
         _sync_kernel_8081_to_loaded_runtimes()
-        msg = f"{name} 已在 :8081 运行并就绪（{k8081['mode_label']}）！"
+        msg = f"{name} 已在 :8081 运行并就绪（{probe.mode_label}）！"
         if cf_cfg["enabled"]:
             _ensure_cloudflare_tunnel()
         if not _tailscale_disabled():
-            _ensure_mcp_bridge()
+            _ensure_mcp_bridge_soon()
         TASK_STATE.update(progress=1.0, message=msg)
         return True, msg
 
     TASK_STATE.update(progress=0.08, message=f"正在通过 colab_kernel 32 路通道下载并装载 {name}...")
     try:
-        # Switching: stop the other model's server and delete the other models' shards (the
-        # disk holds one model at a time) but keep llama-dist, the llama.cpp binaries.
-        if k8081:
+        _stop_finishing_script()
+        if probe.answer is not Answer.NONE or _llm_8081_pids():
             _kill_llama_8081()
-            time.sleep(2)
-        target_root = info["root_dir"]
-        os.makedirs(target_root, exist_ok=True)
-        for other_slug, other_info in runners.items():
-            if other_slug == target_id:
-                continue
-            for base in ("/dev/shm", "/var/colab"):
-                shutil.rmtree(os.path.join(base, other_slug), ignore_errors=True)
-            old_root = other_info["root_dir"]
-            old_dist = os.path.join(old_root, "llama-dist")
-            new_dist = os.path.join(target_root, "llama-dist")
-            if os.path.isdir(old_dist) and not os.path.exists(new_dist):
-                shutil.move(old_dist, new_dist)
-            shutil.rmtree(old_root, ignore_errors=True)
+        os.makedirs(info["root_dir"], exist_ok=True)
+        _make_room_for(target_id, runners, probe.model_id)
 
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
@@ -1568,19 +2083,22 @@ def _run_kernel_llm_boot(target_id: str, hf_token: str = "") -> Tuple[bool, str]
             disable_tailscale=disable_ts,
             has_env_api_key=bool(cf_api_key),
         )
-        proc = subprocess.Popen(
-            [sys.executable, "-u", "-c", runner_code],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            start_new_session=True,  # own process group, so unload can stop its download pool too
-        )
-        _RUNNER["proc"] = proc
+        with _RUNNER_LOCK:
+            if _RUNNER["cancelled"]:
+                return was_cancelled
+            proc = _RUNNER["proc"] = subprocess.Popen(
+                [sys.executable, "-u", "-c", runner_code],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                start_new_session=True,  # own process group, so unload can stop its download pool too
+            )
         assert proc.stdout is not None
+        banner = False
         for raw_line in proc.stdout:
             ln = raw_line.rstrip("\r\n")
             if not ln:
@@ -1590,87 +2108,152 @@ def _run_kernel_llm_boot(target_id: str, hf_token: str = "") -> Tuple[bool, str]
             m_pct = _PROGRESS_RE.search(ln)
             if m_pct:
                 TASK_STATE["progress"] = round(0.10 + 0.65 * (int(m_pct.group(1)) / 100.0), 2)
+            elif "生成 Strata 兼容稠密包" in ln:
+                TASK_STATE["progress"] = 0.78
             elif "加载 " in ln and " 到 GPU" in ln:
                 TASK_STATE["progress"] = 0.82
-            elif "总启动耗时" in ln:
+            elif _READY_BANNER in ln:
                 TASK_STATE["progress"] = 0.98
+                banner = True
+            k_now = _sync_kernel_8081_to_loaded_runtimes() if banner else None
+            if k_now is None:
+                continue
+            with _RUNNER_LOCK:
+                if _RUNNER["cancelled"]:
+                    continue  # it is being stopped: its output ends in a moment
+                _RUNNER.update(proc=None, finishing=proc)
+            threading.Thread(target=_follow_finishing_script, args=(proc, name), daemon=True).start()
+            return _loaded(name, k_now)
         rc = proc.wait()
         proc.stdout.close()
         if _RUNNER["cancelled"]:
-            return False, f"{name} 装载已取消。"
-        if rc != 0:
-            return False, f"{name} 启动失败 (exit={rc})，请查看实时控制台日志。"
+            return was_cancelled
         k_now = _sync_kernel_8081_to_loaded_runtimes()
+        if rc != 0 and not (banner and k_now):
+            return False, f"{name} 启动失败 (exit={rc})，请查看实时控制台日志。"
         if not k_now:
             return False, f"{name} 脚本已退出但 :8081 未就绪，请检查日志。"
+        if rc != 0:
+            print(f"⚠️ {name} 的启动脚本在就绪后出错退出 (exit={rc})，模型不受影响", flush=True)
         # The boot script's own MCP forwarder thread died with it; host it here.
-        if cf_cfg["enabled"]:
-            _ensure_cloudflare_tunnel()
-            if disable_ts:
-                _stop_tailscale()
-                msg = f"{name} 已装载至显存并开启 Cloudflare Tunnel ({k_now['mode_label']})！"
-            else:
-                _ensure_mcp_bridge()
-                msg = f"{name} 已装载至显存并开启 Cloudflare Tunnel 与 Tailscale ({k_now['mode_label']})！"
-        else:
-            _ensure_mcp_bridge()
-            msg = f"{name} 已装载至显存并开启 Tailscale Service ({k_now['mode_label']})！"
-        TASK_STATE.update(progress=1.0, message=msg)
-        return True, msg
+        if not _tailscale_disabled():
+            _ensure_mcp_bridge_soon()
+        return _loaded(name, k_now)
+    except LoadCancelled:
+        return was_cancelled
     except Exception as e:
         err = f"{name} 启动异常: {e}"
         TASK_STATE["message"] = err
         return False, err
     finally:
-        _RUNNER["proc"] = None
+        with _RUNNER_LOCK:
+            _RUNNER["proc"] = None
         touch_activity()
 
 
-def begin_model_load(target_id: str, hf_token: str) -> bool:
-    """Start loading in a thread; False when a load is already running."""
-    if not _LOAD_LOCK.acquire(blocking=False):
-        return False
-    _RUNNER["cancelled"] = False
-    TASK_STATE.update(is_downloading=True, is_loading_vram=True, progress=0.0, message="准备装载模型...")
+class LoadStart(Enum):
+    """What came of asking for a load."""
 
-    def worker():
+    STARTED = "started"
+    BUSY = "busy"  # another load runs, and goes on
+    STOPPING = "stopping"  # an unload is not through, or the load it cancelled has not ended
+
+
+def _end_load() -> None:
+    with _RUNNER_LOCK:
+        TASK_STATE.update(is_downloading=False, is_loading_vram=False)
+        _RUNNER["cancelled"] = False  # a cancel is for the load that runs, never for the next one
+        _LOAD_LOCK.release()
+
+
+def begin_model_load(target_id: str, hf_token: str) -> LoadStart:
+    """Start loading in a thread, once an unload under way is through."""
+    if not _CONTROL_LOCK.acquire(timeout=CONTROL_WAIT_S):
+        return LoadStart.STOPPING
+    try:
+        with _RUNNER_LOCK:  # a load ends under it: the one that holds the lock is the one asked about
+            if not _LOAD_LOCK.acquire(blocking=False):
+                return LoadStart.STOPPING if _RUNNER["cancelled"] else LoadStart.BUSY
+        TASK_STATE.update(is_downloading=True, is_loading_vram=True, progress=0.0, message="准备装载模型...")
+
+        def worker():
+            try:
+                ok, msg = _run_kernel_llm_boot(target_id, hf_token)
+                TASK_STATE["message"] = msg
+                print(("✅ " if ok else "❌ ") + msg, flush=True)
+            finally:
+                _end_load()
+
         try:
-            ok, msg = _run_kernel_llm_boot(target_id, hf_token)
-            TASK_STATE["message"] = msg
-            print(("✅ " if ok else "❌ ") + msg, flush=True)
-        finally:
-            TASK_STATE.update(is_downloading=False, is_loading_vram=False)
-            _LOAD_LOCK.release()
+            threading.Thread(target=worker, daemon=True).start()
+        except BaseException as e:
+            TASK_STATE["message"] = f"装载没有开始: {e}"
+            _end_load()
+            raise
+        return LoadStart.STARTED
+    finally:
+        _CONTROL_LOCK.release()
 
-    threading.Thread(target=worker, daemon=True).start()
+
+def _cancel_load() -> bool:
+    """Stop a load wherever it is; False when none runs."""
+    with _RUNNER_LOCK:
+        if not _LOAD_LOCK.locked():
+            return False
+        _RUNNER["cancelled"] = True
+        proc = _RUNNER["proc"]
+    if proc is not None:
+        _stop_script(proc)
     return True
+
+
+LOAD_FILE = "/content/colab_yoga_load"  # a slug: what the wake wants loaded as soon as this server is up
+
+
+def load_what_the_wake_asked_for() -> None:
+    if not os.path.exists(LOAD_FILE):
+        return
+    try:
+        with open(LOAD_FILE, "r", encoding="utf-8") as f:
+            slug = f.read().strip()
+        os.remove(LOAD_FILE)  # before the load: a server started anew must not begin it again
+        known = slug in _read_runners()
+    except (OSError, ValueError) as e:
+        print(f"[唤醒后加载] 没有加载: {e}", flush=True)
+        return
+    if known:
+        print(f"[唤醒后加载] 开始加载 {model_display_name(slug)}", flush=True)
+        begin_model_load(slug, "")
+    else:
+        print(f"[唤醒后加载] 模型清单里没有 {slug!r}，等人来选", flush=True)
 
 
 def unload_model(model_id: str = "") -> str:
     """Stop :8081 and a boot still running. A model_id other than the served one is a no-op."""
     touch_activity()
-    proc = _RUNNER["proc"]
-    served = _sync_kernel_8081_to_loaded_runtimes()
-    if model_id and model_id != "all" and proc is None and (served is None or served["model_id"] != model_id):
-        msg = "当前指定模型未驻留显存，无需卸载。"
-    elif proc is None and served is None:
-        msg = "当前没有运行中的模型，无需卸载。"
-    else:
-        if proc is not None:
-            _RUNNER["cancelled"] = True
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except Exception:
-                proc.terminate()
-        _kill_llama_8081()
-        for _ in range(20):
-            if _sync_kernel_8081_to_loaded_runtimes() is None:
-                break
-            time.sleep(0.5)
-        msg = "已停止 :8081 上的 llama-server，显存已释放。"
-    TASK_STATE["message"] = msg
-    print(f"[显存管理] {msg}", flush=True)
+    with _CONTROL_LOCK:
+        msg = TASK_STATE["message"] = _unload(model_id)
+        print(f"[显存管理] {msg}", flush=True)
     return msg
+
+
+def _unload(model_id: str) -> str:
+    served = _sync_kernel_8081_to_loaded_runtimes()
+    loading = _LOAD_LOCK.locked()
+    if not loading and model_id and model_id != "all" and LLM_8081_STATE["model_id"] != model_id:
+        return "当前指定模型未驻留显存，无需卸载。"
+    if not loading and served is None and _RUNNER["finishing"] is None and not _llm_8081_pids():
+        return "当前没有运行中的模型，无需卸载。"
+    cancelled = _cancel_load()
+    _stop_finishing_script()
+    _kill_llama_8081()
+    # The load says its last word before this does, and the next one finds the lock free.
+    if cancelled:
+        if not _LOAD_LOCK.acquire(timeout=LOAD_STOP_WAIT_S):
+            return "正在停止装载，还没有停下来；停下来之后才能加载别的模型。"
+        _LOAD_LOCK.release()
+    _sync_kernel_8081_to_loaded_runtimes()
+    return "已停止 :8081 上的推理服务，显存已释放。"
 
 
 # ==============================================================================
@@ -1681,42 +2264,68 @@ MCP_BRIDGE_CHECK_TICKS = 3  # 15 s
 MCP_BRIDGE_SELFTEST_TICKS = 12  # 60 s
 
 
+WATCHDOG_REPEAT_ERROR_S = 600.0  # how long the same error is not logged again
+
+
 def _idle_watchdog_loop() -> None:
+    """Never ends but by a release: without it no chat keeps the runtime, and the keeper
+    releases it while it is used. An error costs the round it happens in."""
     tick = 0
+    logged: Dict[str, float] = {}  # which error, by type and place -> when it was logged
     while True:
+        try:
+            if _watchdog_tick(tick):
+                return
+        except Exception as e:
+            at = traceback.extract_tb(e.__traceback__)[-1]
+            which = f"{type(e).__name__} {at.filename}:{at.lineno}"
+            if which not in logged or _mono() - logged[which] >= WATCHDOG_REPEAT_ERROR_S:
+                logged[which] = _mono()
+                print("[看门狗] 这一轮出错，下一轮继续:\n" + traceback.format_exc(), flush=True)
         time.sleep(WATCHDOG_TICK_S)
         tick += 1
-        # Download/load and any inference on :8081 (web, Magpie, MCP chats go straight to
-        # llama-server) count as use and keep the Jupyter heartbeat going.
-        llm_active = _sample_llama_8081_slots()
-        if LLM_8081_STATE["online"] and tick % MCP_BRIDGE_CHECK_TICKS == 0:
-            if not _tailscale_disabled():
-                try:
-                    _ensure_mcp_bridge()
-                    if tick % MCP_BRIDGE_SELFTEST_TICKS == 0:
-                        _mcp_bridge_selftest()
-                except Exception as e:
-                    MCP_BRIDGE_STATE["error"] = str(e)[:160]
-        if tick % MCP_BRIDGE_CHECK_TICKS == 0 and load_cloudflare_config()["enabled"]:
+
+
+def _watchdog_tick(tick: int) -> bool:
+    """One look at what the runtime does; True once it has been released."""
+    if tick == 0:
+        _sync_kernel_8081_to_loaded_runtimes()  # a model may serve since before this server started
+        return False
+    # Download/load and any inference on :8081 (web, Magpie, MCP chats go straight to
+    # llama-server) count as use and keep the Jupyter heartbeat going.
+    llm_active = _sample_llama_8081_slots()
+    _USE.count("loading_s" if is_loading_model() else "busy_s" if llm_active else "idle_s")
+    in_use = llm_active or is_loading_model()
+    if in_use:
+        touch_activity()  # before anything below can fail
+    _end_what_a_dead_script_left()
+    # In every round, also when the slots answered: a silence that only a console's call met
+    # would otherwise seem to last until the next one.
+    _PROBE_CELL.get(_apply_kernel_8081_probe)
+    if llm_state() is LlmState.READY and tick % MCP_BRIDGE_CHECK_TICKS == 0:
+        if not _tailscale_disabled():
             try:
-                _ensure_cloudflare_tunnel()
+                _ensure_mcp_bridge()
+                if tick % MCP_BRIDGE_SELFTEST_TICKS == 0:
+                    _mcp_bridge_selftest()
             except Exception as e:
-                CLOUDFLARE_STATE["error"] = str(e)[:160]
-        if llm_active or TASK_STATE["is_downloading"] or TASK_STATE["is_loading_vram"]:
-            touch_activity()
-            continue
-        if IDLE_TIMEOUT_MINUTES <= 0:
-            _ping_local_colab_jupyter(force=False)
-            continue
-        if time.time() - LAST_ACTIVE_TIME >= IDLE_TIMEOUT_MINUTES * 60:
-            print(f"🛑 [自动省额度看门狗] 已连续闲置 {IDLE_TIMEOUT_MINUTES} 分钟，正在自动释放 Colab 虚拟机...", flush=True)
-            ok, msg = disconnect_colab_runtime()
-            print(msg, flush=True)
-            if ok:
-                break
-            time.sleep(45)  # failed: retry, but not every tick
-        else:
-            _ping_local_colab_jupyter(force=False)
+                MCP_BRIDGE_STATE["error"] = str(e)[:160]
+    if tick % MCP_BRIDGE_CHECK_TICKS == 0 and load_cloudflare_config()["enabled"]:
+        try:
+            _ensure_cloudflare_tunnel()
+        except Exception as e:
+            CLOUDFLARE_STATE["error"] = str(e)[:160]
+    if in_use:
+        return False
+    if IDLE_TIMEOUT_MINUTES <= 0 or time.time() - LAST_ACTIVE_TIME < IDLE_TIMEOUT_MINUTES * 60:
+        _ping_local_colab_jupyter(force=False)
+        return False
+    print(f"🛑 [自动省额度看门狗] 已连续闲置 {IDLE_TIMEOUT_MINUTES} 分钟，正在自动释放 Colab 虚拟机...", flush=True)
+    ok, msg = disconnect_colab_runtime()
+    print(msg, flush=True)
+    if not ok:
+        time.sleep(45)  # retry, but not every tick
+    return ok
 
 
 # ==============================================================================
@@ -1746,12 +2355,24 @@ class CloudflareConfigRequest(BaseModel):
     clear_api_key: bool = False
 
 
+GZIP_MIN_BYTES = 1024  # a smaller body fits one packet as it is
+
+
+def _takes_gzip(accept_encoding: str) -> bool:
+    for part in accept_encoding.lower().split(","):
+        coding, _, params = part.partition(";")
+        if coding.strip() == "gzip":
+            return not re.fullmatch(r"\s*q=0(\.0*)?\s*", params)
+    return False
+
+
 def get_status() -> Dict[str, Any]:
-    _sync_kernel_8081_if_stale()
+    _PROBE_CELL.refresh_soon(_apply_kernel_8081_probe)  # a :8081 that hangs must not hang the status
     hw = get_hardware_snapshot()
     uptime = _runtime_uptime_seconds()
     return {
         "server_version": SERVER_VERSION,
+        "runners_sha": runners_sha(),
         "gpu_name": hw["gpu_name"],
         "vram_used_gb": hw["vram_used_gb"],
         "vram_total_gb": hw["vram_total_gb"],
@@ -1773,6 +2394,7 @@ def get_status() -> Dict[str, Any]:
         "context_length": CONTEXT_LENGTH,
         "llm_server": get_llm_8081_status(),
         "cloudflare_tunnel": get_cloudflare_status(),
+        "use": _USE.snapshot(),
     }
 
 
@@ -1790,20 +2412,25 @@ def create_app() -> FastAPI:
         return await call_next(request)
 
     @app.get("/health")
-    def api_health():
+    async def api_health():  # on the event loop: it answers however many calls wait in the threads
         return {
             "ok": True,
+            "idle_seconds": int(max(0.0, time.time() - LAST_ACTIVE_TIME)),
             "idle_timeout_minutes": IDLE_TIMEOUT_MINUTES,
             "idle_remaining_seconds": idle_remaining_seconds(),
             "is_downloading": TASK_STATE["is_downloading"],
             "is_loading_vram": TASK_STATE["is_loading_vram"],
-            "llm_online": bool(LLM_8081_STATE["online"]),
+            "llm_online": llm_state() is LlmState.READY,
         }
 
     @app.get("/api/status")
-    def api_status():
+    def api_status(request: Request):
         # A ready dict straight into JSONResponse skips FastAPI's per-field re-encoding.
-        return JSONResponse(get_status())
+        plain = JSONResponse(get_status(), headers={"Vary": "Accept-Encoding"})
+        if len(plain.body) < GZIP_MIN_BYTES or not _takes_gzip(request.headers.get("accept-encoding", "")):
+            return plain
+        return Response(gzip.compress(plain.body, 5), media_type="application/json",
+                        headers={"Vary": "Accept-Encoding", "Content-Encoding": "gzip"})
 
     @app.post("/api/load_model")
     def api_load_model(req: LoadModelRequest):
@@ -1814,7 +2441,8 @@ def create_app() -> FastAPI:
         # A load already in progress keeps running; its progress shows in the status.
         if not req.model_id.strip():
             return JSONResponse({"ok": False, "message": "model_id is required"}, status_code=400)
-        begin_model_load(req.model_id.strip(), req.hf_token)
+        if begin_model_load(req.model_id.strip(), req.hf_token) is LoadStart.STOPPING:
+            return JSONResponse({"ok": False, "message": "上一个模型还没有停下来，没有开始加载，请稍后再试。"}, status_code=409)
         return get_status()
 
     @app.post("/api/unload_model")
@@ -1832,6 +2460,7 @@ def create_app() -> FastAPI:
     def api_config_idle(req: IdleConfigRequest):
         global IDLE_TIMEOUT_MINUTES
         IDLE_TIMEOUT_MINUTES = max(0, req.idle_timeout_minutes)
+        save_idle_setting()
         touch_activity()
         return get_status()
 
@@ -1898,7 +2527,7 @@ def _publish_tunnel() -> None:
             break
         except Exception as e:
             print(f"COLAB_YOGA_TUNNEL_ERROR 第 {attempt} 次: {e}", flush=True)
-            time.sleep(15)
+            time.sleep(min(15, 2 ** (attempt - 1)))
     url = "https://" + re.sub(r"^https?://", "", url)
     print(f"{URL_MARKER}{url}", flush=True)
 
@@ -1906,6 +2535,8 @@ def _publish_tunnel() -> None:
 def main() -> None:
     install_console_mirror()
     load_api_token()  # before the port opens: no request is ever served without one
+    load_idle_setting()
+    _USE.start(_runtime_uptime_seconds())
     print(f"Colab-yoga server {SERVER_VERSION} 启动中 (port {SERVER_PORT})，控制接口需要 Bearer 令牌", flush=True)
     # llama-server and the MCP forwarder are deliberately left to run on their own.
     threading.Thread(target=_idle_watchdog_loop, daemon=True).start()
@@ -1913,6 +2544,7 @@ def main() -> None:
     threading.Thread(target=_publish_tunnel, daemon=True).start()
     if load_cloudflare_config()["enabled"]:
         threading.Thread(target=_ensure_cloudflare_tunnel, daemon=True).start()
+    load_what_the_wake_asked_for()
     import uvicorn
     uvicorn.run(create_app(), host="0.0.0.0", port=SERVER_PORT, log_level="warning")
 

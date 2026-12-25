@@ -1,8 +1,8 @@
 # Colab-yoga architecture
 
-Colab-yoga runs the owner's own LLMs (colab-gpu-llm-service's colab_kernel runners) on a
-Colab GPU and serves them on llama-server :8081 over Tailscale to the web UI, Magpie and a
-local MCP bridge. Conversations never pass through Colab-yoga; it manages the GPU:
+Colab-yoga runs the owner's own LLMs (colab-gpu-llm-service's colab_kernel runners, using either
+`llama-server` or `Strata`) on a Colab GPU and serves them on `:8081` over Tailscale to the web UI,
+Magpie and a local MCP bridge. Conversations never pass through Colab-yoga; it manages the GPU:
 what it costs, which model runs, whether each way in works, and that the runtime stays alive
 exactly as long as it is used. LLM only: no video, image, ComfyUI or Gradio API gateway.
 
@@ -27,7 +27,7 @@ to standard. Provenance and update instructions are in [gpu-reference.md](gpu-re
 Colab-yoga.exe  (or Colab-yoga.app on macOS)
 runtime\python.exe, runtime\pythonw.exe   Windows: python.org embeddable CPython 3.12.10 (python312._pth: python312.zip, ".", "..", "..\site-packages")
 runtime/bin/python3                        macOS arm64: python-build-standalone CPython 3.12.10 (colab_yoga.pth: "../../../..", "../../../../site-packages")
-site-packages/                             the packages pinned in bridge/requirements.txt (51 wheels)
+site-packages/                             the packages pinned in bridge/requirements.txt (43 wheels on Windows)
 bridge/colab_yoga_bridge.py
 server/colab_yoga_server.py, server/vm_boot.py
 skills/colab-yoga/SKILL.md, references/api.md   release zip only: the agent skill, copy this folder into an agent's skills directory
@@ -35,7 +35,7 @@ colab_kernel_runners.json                 not part of the repo or a release; exp
 ```
 
 The release zip is the same tree under a `Colab-yoga/` folder (plus README.txt, LICENSE, NOTICE,
-without `colab_kernel_runners.json`). The binary uses its own directory (or the folder holding
+without `colab_kernel_runners.json` and without the tests and type stubs inside `site-packages/`). The binary uses its own directory (or the folder holding
 `Colab-yoga.app` on macOS) as the install when `bridge/colab_yoga_bridge.py` is beside it, so an
 unzipped package runs where it was unpacked; otherwise it falls back to `<LocalDir>/Programs/Colab-yoga`
 (a dev build run from `console/dist`). Config and state stay in `%LOCALAPPDATA%\Colab-yoga` on
@@ -48,9 +48,12 @@ wheel hashes pinned; `pip install --target --platform win_amd64 --python-version
 --only-binary=:all: --no-deps --require-hashes`) with a host Python's pip. An existing `runtime\`
 or a `site-packages\` that already matches the lock is left alone. Bumping Python means changing
 the URL and hash in `install.py`; bumping a package means changing `bridge/requirements.txt`.
+What colab-cli depends on but the bridge never imports is left out there; `--check` therefore also
+imports and builds every entry point with the bundled runtime (`check_bridge_runtime`).
 
 Config and state: `%LOCALAPPDATA%\Colab-yoga\settings.json`, `keeper.json`, `ledger.json` (the
-official balance as read, below), `server_token.json` (the control token below; per user, never
+official balance as read, below), `credits.json` (which units expire when, below), `history.json` (past sessions, below; `book.json`
+and `books.lock` beside it are the bridge's own), `server_token.json` (the control token below; per user, never
 in the repo or a package).
 
 Runner scripts (with real keys, never committed or packaged): `colab_kernel_runners.json`, where
@@ -62,14 +65,44 @@ first that exists wins.
 
 The models are the entries of that file: one per slug, with `alias` (the name llama-server
 reports on `/v1/models`), `title`, `root_dir`, `files[]` (`size` in bytes) and the boot script
-`code`, and optionally a display `name`, `tags[]` and a `note`. Both the console and the server
+`code`, and optionally a display `name`, `tags[]`, a `note` and `base`, the repository of the
+original model it was made from. Both the console and the server
 build their model list from it and know no model of their own: an entry without a `name` is
 shown by its alias, with its size summed from `files`. A served alias that is not in the file is shown as
 that alias and is never taken for one of the known models. Without the file the console lists
 no model and says to export it from colab-gpu-llm-service (`colab_kernel.py`); it re-reads the
-file when it changes. The console takes the access address (Tailscale Service host) from the
+file when it changes. The console shows the models of one `base` (compared without case) as one
+card and keeps them next to each other in its other lists; one without `base` stands by itself.
+A multi-version card in the rail can be folded from its header (remembered in `settings.json` as
+`collapsedGroups`), keeping one status line visible whenever one of its versions runs or loads.
+Series and individual versions can also be hidden from the rail without leaving the catalog
+(`hiddenGroups` / `hiddenModels`, surfaced automatically while running and restored from the
+bottom disclosure), pinned to the top (`pinnedGroups` / `pinnedModels`), and reordered by
+vertical drag-and-drop or context menu (`groupOrder` / `modelOrder`).
+Any series can also be hidden from the rail via its context menu or **管理** (remembered as
+`hiddenGroups`, without altering the runners file), surfacing automatically while one of its
+models runs or loads and restorable from the collapsed hidden drawer at the foot of the rail.
+The console takes the access address (Tailscale Service host) from the
 `SERVICE_FQDN` in the scripts, else from the first `*.ts.net` host in them; when neither is
 there, fill it in by hand under "Connection" → "Access addresses".
+
+### Managing the list
+
+"管理" beside the model list takes a Hugging Face link and removes models. The console runs the
+bridge's `model_inspect <link>`, `model_add <link> --choice <id>`, `model_remove <slug>`,
+`model_restore <slug>` and `model_list` (the removed ones that can be put back), and the bridge
+runs `add_model.py` of colab-gpu-llm-service, found next to the local MCP helper; without that
+project, or with one that predates the command, the answer has `state` `absent` or `outdated`. What
+fits, the boot script, the registry and finding the `base` are that project's. An entry it marks
+`added` is forgotten when removed; one of its own can be put back, and is only removable when
+`model_list` answers. A model that runs or loads cannot be removed. The bridge passes the console's `hfToken` on as `HF_TOKEN`.
+
+The instance loads from the copy of the runners file it got at wake. `GET /api/status` names that
+copy as `runners_sha` (the first 16 hex digits of its SHA-256); when it is not this PC's file, the
+console runs `push_runners`, which uploads the file over it, and does so before a load that would
+otherwise miss a model. Unasked it sends each list once, so that two computers' consoles do not
+take turns. The server reads the file at every load, so nothing restarts. A server
+that reports no `runners_sha` gets the file when it changes while the console runs.
 
 ### Local MCP lifecycle
 
@@ -79,8 +112,8 @@ lifecycle lock, authenticated readiness and PID-verified stopping. Its final std
 and contains no token. Discovery uses `COLAB_LOCAL_MCP_SCRIPT`, install-local
 `local_mcp_bridge.json` (`script`), then the standard agent skill directories.
 
-Wake starts it after the server URL is known. The keeper checks at most once per 60 seconds
-on a background thread, so an 8-second readiness wait cannot stall the kernel heartbeat.
+Wake starts it after it has printed the server URL. The keeper asks its `/health` at most once per
+60 seconds, and only runs the helper when that does not answer, on a background thread, so an 8-second readiness wait cannot stall the kernel heartbeat.
 Automatic cleanup rechecks account assignments and live CLI keepers; unknown or still-active
 accounts keep the bridge. The dashboard offers an asynchronous start independent of any GPU,
 locks the button during a request, then refreshes identity-based `/health` before presenting
@@ -99,9 +132,10 @@ run with the current user permissions; cwd is not a sandbox and Pi session polic
 
 The server is reachable from the internet through its gradio.live tunnel, so its control calls
 need `Authorization: Bearer <token>`. `wake` makes a random token (`secrets.token_urlsafe(32)`),
-uploads it to `/content/colab_yoga_token` through the Contents API (not through code sent to the
-kernel, whose history is kept) and stores it in `%LOCALAPPDATA%\Colab-yoga\server_token.json`
-before it prints `WAKE_URL:`. The server reads `COLAB_YOGA_TOKEN`, else that file; with neither
+uploads it to `/content/colab_yoga_token.new` through the Contents API (not through code sent to the
+kernel, whose history is kept), has the boot code move it to `/content/colab_yoga_token` right before
+the server starts, and back out when the older server turns out to run on, and stores it in
+`%LOCALAPPDATA%\Colab-yoga\server_token.json` before it prints `WAKE_URL:`. The server reads `COLAB_YOGA_TOKEN`, else that file; with neither
 it makes one and writes the file itself. `discover_url` reads the file back from the VM (the
 same place it reads the URL) and stores it locally without printing it. The token never appears
 in the log, in the status, or in the `COLAB_YOGA_URL` line, and the console and bridge send it
@@ -117,13 +151,40 @@ enough; it is not a defence against the tunnel operator, who relays the traffic.
 
 - Files: `/content/colab_yoga_server.py`, its log `/content/colab_yoga_server.log`,
   `/content/colab_kernel_runners.json`, the control token `/content/colab_yoga_token`,
-  forwarder `/content/colab_yoga_mcp_bridge.py`.
+  forwarder `/content/colab_yoga_mcp_bridge.py`, `colab_yoga_idle` (the idle minutes),
+  `colab_yoga_load` (what to load first, below), `colab_yoga_use.json` (what the time went to,
+  below) and `colab_yoga_models.json` (which models are on the disk, and when each was last used).
+- `wake --load <slug>` has a new machine load that model without being asked again: the slug is
+  uploaded before the server starts, and the server deletes the file and begins, side by side with
+  its tunnel. The console passes it when 服务就绪后 is set to 加载上次的模型 (`wakeLoadLast` in
+  `settings.json`, off by default). A machine that is reused ignores it, and no Hugging Face token
+  goes with it.
+- A load is done when the boot script prints its banner (the line with 总启动耗时) and `:8081`
+  serves; the script goes on behind it (warm-up, giving memory back), and a switch or an unload ends
+  it first. An unload and the start of a load exclude each other: a load asked for while the last one
+  is still being stopped waits up to 10 s, then gets a 409.
+- Switching keeps the other models' files on disk while 30 GB remain beside what the new one still
+  has to download, and deletes the least recently used first; their copies on the RAM disk always go.
+  Files a cancelled download left unfinished are deleted before the boot script can take them for
+  whole.
 - The server listens on `0.0.0.0:7860` and, once its public tunnel is up, prints one line
   `COLAB_YOGA_URL=https://…` to its log. Wake, discover and the keeper find the URL by that line.
 - A failed `wake` (upload, boot, tunnel) gives back an instance that this very call
   allocated, then prints `WAKE_ERROR:` and exits 1; a reused instance is left running. A
   successful one exits 0 after `WAKE_URL:`. The console takes the outcome from those two
   line prefixes and does not notify twice for the exit code.
+- `wake --grab` asks for the GPU until Colab has one. Colab holds a request it cannot fill for
+  about 30 s and answers 503, so the next request follows at once; refusals that come sooner
+  (412, 5xx, no network) are spaced 3 s, a 429 doubles that up to 2 minutes, and 400, 401 and
+  403 end it. One request at a time, all naming the same notebook, so a lost answer cannot
+  become a second machine; however a grab ends, it first asks whether that notebook has one.
+  It gives up after 6 hours, or when the account gets an instance
+  some other way, and unlike a plain wake it never releases an instance of another type.
+  Each refusal prints `WAKE_GRAB: {"attempt", "waited_s", "next_s", "reason"}`; the line
+  `WAKE_LOG: ✅ 成功分配 …` says a machine came and billing began. With `--stdin-cancel` a line
+  `cancel` on stdin, or its end, stops it, as a stdout that nobody reads any more always does: the request in flight is waited for (up to 45 s) and
+  a machine it brings goes back, then `WAKE_ERROR:` and exit 1. Once the machine is being
+  deployed to, cancel does nothing.
 - Wake never kills llama-server :8081 or the MCP forwarder. It kills an older server of either
   name (`/content/colab_yoga_server.py`, legacy `/content/app.py`) so only one idle watchdog runs.
 - The Colab session name in `~/.config/colab-cli/sessions.json` is `easycolab`, shared with
@@ -155,8 +216,9 @@ skill folder so an agent that has only the skill, or the release zip, can read i
 there and change it together with `server/colab_yoga_server.py` and the console's `Status`
 struct (`console/backend.go`); this file does not repeat it.
 
-What `/api/status` costs: GPU/RAM/disk telemetry and the :8081 identity probe are cached for
-about 2 s and shared by concurrent polls (one computation, not one per request); the GPU is
+What `/api/status` costs: GPU/RAM/disk telemetry is cached for about 2 s and shared by concurrent
+polls (one computation, not one per request). The :8081 probe is never waited for: a status shows
+the last one and has the next made in the background, so a model that hangs delays nothing. The GPU is
 read through libnvidia-ml once it has agreed with `nvidia-smi`, and through `nvidia-smi`
 otherwise; the model alias is re-read from `/v1/models` every 10 s while `/health` keeps
 answering (load and unload always probe fresh); the app log is followed from a remembered
@@ -172,19 +234,59 @@ until it is restarted.
   one is alive), so a command-line-only `wake` is kept alive too. Both start
   `<app>\runtime\pythonw.exe -X utf8 <bridge> keeper` detached.
 - The keeper (`colab_yoga_bridge.py keeper`, detached pythonw) runs one short kernel
-  execution every 30 s, which is what stops Colab reclaiming a CLI runtime after 21–35 min.
-  In that execution it reads `/health` inside the VM; at `idle_remaining_seconds == 0` it
-  releases the runtime via the official API. It stops if the server is gone for 20 min, the
-  assignment disappears, or after 24 h. When a colab_keepalive.py daemon (Track A) already
+  execution every 30 s, which is what stops Colab reclaiming a CLI runtime after 21–35 min. It keeps
+  its connection to the kernel from one beat to the next; a beat that gets no answer on it within
+  20 s is made again at once on a new one, so no beat depends on an old connection.
+  In that execution it reads `/health` and `colab_yoga_use.json` inside the VM. What it does with the machine follows
+  the owner's choice (below); it ends when the assignment disappears, and in idle mode also when
+  the server has been gone for 20 min. When a colab_keepalive.py daemon (Track A) already
   covers the runtime it does not stop at once: it skips its own heartbeat and the in-VM
   status read for that cycle, and because it then sees no server status it exits with
   `server_unreachable` once 20 min have passed since it last read one, leaving the daemon
   to keep the runtime alive.
 - The server's watchdog counts as use: model download/load, and any inference on :8081
   (`/slots`: busy slot, token counters, `id_task`, last-request stamps), which is how web,
-  Magpie and MCP chats keep the runtime. It samples every 5 s, so a chat resets the idle
-  countdown within 5 s; the console polls the status every 2.5 s and counts the seconds down
-  locally in between, re-anchoring on each poll (for at most 60 s without one).
+  Magpie and MCP chats keep the runtime. A model that is `stuck` (its processes there, `/health`
+  silent for 30 s) does not count. It samples every 5 s, so a chat resets the idle countdown within
+  5 s; the console polls the status every 2.5 s (every second during a load, every 30 s from the
+  tray) and counts the seconds down locally in between, re-anchoring on each poll (for at most 60 s
+  without one). An error in one round is logged and costs that round only.
+
+### How long a machine is kept
+
+The owner chooses, per machine: `idle` (released after 15, 30 or 60 minutes without use, what a
+new machine starts with), `until` (a time) or `hold` (until they release it; an optional line in
+CU only reminds). `bridge/keep_policy.py` holds the rules and `keep.json` the choices, by endpoint,
+plus one for the next machine, which is used up by it. The bridge command `keep` writes it, the
+console through that command; the keeper carries it out, console or not.
+
+- A machine held is never given back by this program: not for a dead server, a lost network, an
+  unreadable `keep.json` or its age. `decide()` answers `beat` whenever it does not know better.
+  Colab's own limit (about 12 h, up to about 24 h on Pro+) still ends it.
+- The server's watchdog releases by itself, so it is set to match: the minutes in idle mode, else
+  0. It starts with what `/content/colab_yoga_idle` says, which a wake uploads before the boot, so
+  a server started anew does not count by its default; the keeper corrects it when it differs. One
+  that will not be told is stopped before it can release a held machine, and started again.
+- A new machine is bound to its choice as it is allocated, and `wake` then prints
+  `WAKE_MACHINE:{"endpoint", "accel"}`. A deployment that fails gives the machine back only in idle
+  mode, and a wake for another GPU type refuses while a machine is held or kept until a time.
+- A machine whose choice is not on file (from before 0.8.1) is taken as its server is set.
+- When the VM answers and its server does not, twice in a row, the keeper runs `vm_boot.py` again:
+  at once, after 90 s, 10 min, then every 30 min; in idle mode three times at most, since every
+  start resets the idle clock. The model on :8081 is not touched. `wake.json` marks a
+  wake under way, which restarts the server itself.
+- A release that fails is tried again with the next beat; the keeper does not leave a machine
+  that still bills.
+- On Windows a scheduled task, `Colab-yoga keeper`, runs `keeper_guard` every 5 minutes, which
+  starts a keeper that died; the keeper sets it while there is a machine and removes it with the
+  machine. A task not renewed for 48 hours deletes itself. A keeper writes `rev` into `keeper.json`: a console or wake that needs a newer one
+  replaces it. macOS has no such guard: there the console restarts the keeper.
+- Reminders (`due()`): the CU line and every 50 CU after it; 1, 2, 4, 8… hours without use; 30 and
+  10 minutes before `until`; 11 and 23 hours of age; 10 minutes without a heartbeat; the end of a
+  machine nobody released. The keeper writes them to `reminders.json` and starts
+  `Colab-yoga --background` (tray only), and the console shows those it has not shown yet.
+- A redeploy asks for the type the machine has, whatever is chosen for the next one: another type
+  would release it first.
 
 ## Billing
 
@@ -192,8 +294,11 @@ Colab books compute units about every 5 minutes, each step roughly `consumptionR
 times the time since the previous one; between steps the balance does not move. The console
 therefore shows what the ledger deducted, not uptime × rate:
 
-- The keeper reads `ccu-info` every 15 s between its beats (and once after it releases);
-  `auth_status` also writes when nothing is assigned, or when no keeper has read for 45 s.
+- The keeper reads `ccu-info` every 15 s between its beats (and once after it releases), and writes
+  what changed at once, else every 45 s; `auth_status` also writes when nothing is assigned, or when
+  no keeper has written for 60 s. While the keeper's figures are fresh (under 2 minutes old) the
+  console takes balance, rate and count from them and runs `auth_status` only when something
+  changed, and every 10 minutes; without an instance every 80 s, or 5 minutes from the tray.
   Both fold the reading into `ledger.json` (`ledger_observe`): `idle_balance` is the last
   balance with nothing assigned, and a session (a stretch with assignments) keeps
   `start_balance` and `points`, the readings where the balance dropped. `wake` reads once
@@ -214,3 +319,48 @@ therefore shows what the ledger deducted, not uptime × rate:
 - When a colab_keepalive.py daemon covers the runtime the keeper exits after 20 min (above),
   and the ledger is read by the console's account poll instead (every 40 s with the window
   shown, 80 s from the tray), so settlement times are coarser.
+
+### What a session went to, and past sessions
+
+- The server counts the runtime's seconds by what its watchdog sees every 5 s: loading a model,
+  inference, or neither (`use` in the status; the time before its first look counts as loading). It
+  keeps them in `/content/colab_yoga_use.json`, so a server started anew goes on counting. The bill
+  card divides what the ledger deducted by those shares: Colab charges them all alike.
+- `bridge/books.py` keeps `book.json`: every reading of the balance, every list of machines and every
+  reason for an end is one fact, folded in under a system lock (`books.lock`, which the system drops
+  with its process and nobody deletes) by whichever command has it. `history.json` is made from it
+  and holds the last 400 finished sessions, without account, endpoint or model; the console only
+  reads it.
+- CU are added up from the drops between readings. A drop larger than the machine can have cost in
+  the time it ran is not the session's (units that expired, or were used elsewhere) and makes it
+  inexact, as do a gap of over 2 hours and a new machine before the last charge is booked. The last
+  charge is waited for 7 minutes; until then the session is inexact, shown as "≥".
+- The reason is the weightiest claimed: released by hand, then the keeper's own (idle, or a time),
+  then gone from the account's list. A session ends when Colab confirmed the release, else when it
+  was last seen to run, never when somebody noticed.
+- Bookkeeping never fails a command; what went wrong is in `keeper.json` as `books_trouble`.
+
+### Which units expire first
+
+Units expire 90 days after they arrive, but `ccu-info` and the plan page give only the total. So
+`auth_status` folds each balance it reads into lots (`bridge/credit_lots.py`, kept in
+`credits.json` by a hash of the account's email) and returns them as `credits`, soonest to expire
+first. The keeper does not: it cannot tell whose balance it reads after an account switch.
+
+- A rise is a lot that arrived since the reading before, so its expiry is counted from that
+  reading: the earliest it can be, shown as "最早" when the two readings are over a day apart. A
+  rise of 1 CU or less corrects the newest lot.
+- A drop comes off the lot that expires first. Colab does not document its order; this is an
+  assumption, and the console says so.
+- What was there at the first reading is one lot with only a latest expiry ("最晚"). `credits --lot
+  2026-01-31=500 --lot …` replaces the guess: name every arrival since the oldest one; the balance
+  is what is left of the newest, and anything beyond them came earlier. Until then the card gives no
+  countdown or daily figure. "每一批" has a form for it (`console/arrivals.go`), filled with the
+  arrivals known so far, which runs the same command.
+- The lots always add up to the balance. Use between two readings that also hold an arrival makes
+  that lot smaller than what was granted and leaves the difference on older ones. When such a lot is
+  over (2 days past the last day it can live) and its units are still there, they go to the next lot;
+  if no reading was taken for over a day around its expiry, they are an arrival that hid it, dated
+  from the last reading before.
+- The bill card's daily figure is the largest of (this lot and all before it) ÷ (days to its
+  expiry), over the lots there are now; later arrivals are not in it.

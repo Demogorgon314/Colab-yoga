@@ -3,27 +3,29 @@ package main
 import (
 	"runtime"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-// Palette follows macOS / Apple HIG system colors: crisp neutral surfaces, hairline
-// separators, and System Blue as the primary action tint in both dark and light modes.
+// Palette follows anthropic.com's design tokens (its CSS: ivory #FAF9F5 / #F0EEE6 /
+// #E8E6DC, slate #141413…#5E5D59, clay #D97757 / #C6613F, sky #6A9BCC, olive #788C5D),
+// with its dark theme built from the same slate ramp.
 type Palette struct {
-	Dark                                  bool
-	Bg, Panel, Card, Raised, Hover        ui.Color
-	Border, BorderStrong                  ui.Color
-	Text, Text2, Text3                    ui.Color
-	Accent, AccentHover, AccentText       ui.Color
-	Ink, InkHover, InkText                ui.Color // primary action buttons (Apple System Blue)
-	Success, Warning, Danger, Info, Muted ui.Color
-	Off                                   ui.Color // the label of a control that cannot be used now
-	ChartVRAM, ChartRAM, ChartDisk        ui.Color
+	Bg, Panel, Card, Raised, Hover        s.Color
+	Border, BorderStrong                  s.Color
+	Text, Text2, Text3                    s.Color
+	Accent, AccentHover, AccentText       s.Color
+	Ink, InkHover, InkText                s.Color // primary buttons: ink on ivory, ivory on slate
+	Success, Warning, Danger, Info, Muted s.Color
+	Off                                   s.Color // the label of a control that cannot be used now
+	Gauge                                 s.Color
 }
 
+// Fonts installed on this machine; CoreText / DirectWrite falls back along each list, CJK included.
 var (
 	fontSerif = platformFont(
 		"SF Pro Display, -apple-system, PingFang SC, Helvetica Neue",
-		"Segoe UI Variable Display, Segoe UI, Noto Sans SC, Microsoft YaHei UI",
+		"Anthropic Serif, Anthropic Serif Web Display Light, Noto Serif SC, Georgia",
 	)
 	fontSans = platformFont(
 		"SF Pro Text, -apple-system, PingFang SC, Helvetica Neue",
@@ -31,7 +33,7 @@ var (
 	)
 	fontMono = platformFont(
 		"SF Mono, Menlo, PingFang SC, monospace",
-		"Cascadia Mono, Consolas, Noto Sans SC, monospace",
+		"Anthropic Mono Web, Cascadia Mono, Consolas, Noto Sans SC",
 	)
 )
 
@@ -43,46 +45,57 @@ func platformFont(darwin, other string) string {
 }
 
 var darkPalette = Palette{
-	Dark: true,
-	Bg:   ui.Hex("#1C1C1E"), Panel: ui.Hex("#171719"), Card: ui.Hex("#252528"),
-	Raised: ui.Hex("#323236"), Hover: ui.Hex("#3E3E42"),
-	Border: ui.Hex("#323236"), BorderStrong: ui.Hex("#48484D"),
-	Text: ui.Hex("#F5F5F7"), Text2: ui.Hex("#AEAEB2"), Text3: ui.Hex("#8E8E93"),
-	Accent: ui.Hex("#0A84FF"), AccentHover: ui.Hex("#409CFF"), AccentText: ui.Hex("#FFFFFF"),
-	Ink: ui.Hex("#0A84FF"), InkHover: ui.Hex("#409CFF"), InkText: ui.Hex("#FFFFFF"),
-	Success: ui.Hex("#30D158"), Warning: ui.Hex("#FF9F0A"), Danger: ui.Hex("#FF453A"),
-	Info: ui.Hex("#64D2FF"), Muted: ui.Hex("#636366"),
-	Off:       ui.Hex("#6E6E73"),
-	ChartVRAM: ui.Hex("#0A84FF"), ChartRAM: ui.Hex("#5E5CE6"), ChartDisk: ui.Hex("#30D158"),
+	Bg: s.Hex("#1F1E1D"), Panel: s.Hex("#1A1918"), Card: s.Hex("#262624"),
+	Raised: s.Hex("#30302E"), Hover: s.Hex("#3D3D3A"),
+	Border: s.Hex("#30302E"), BorderStrong: s.Hex("#4D4C48"),
+	Text: s.Hex("#FAF9F5"), Text2: s.Hex("#C2C0B6"), Text3: s.Hex("#9C9A92"),
+	Accent: s.Hex("#D97757"), AccentHover: s.Hex("#E08A6D"), AccentText: s.Hex("#141413"),
+	Ink: s.Hex("#FAF9F5"), InkHover: s.Hex("#E8E6DC"), InkText: s.Hex("#141413"),
+	Success: s.Hex("#9CB27A"), Warning: s.Hex("#D9A55B"), Danger: s.Hex("#E07A6A"),
+	Info: s.Hex("#90C3F6"), Muted: s.Hex("#73726C"),
+	Off:   s.Hex("#73726C"),
+	Gauge: s.Hex("#6A9BCC"),
 }
 
 var lightPalette = Palette{
-	Bg: ui.Hex("#F5F5F7"), Panel: ui.Hex("#ECECF0"), Card: ui.Hex("#FFFFFF"),
-	Raised: ui.Hex("#EFEFF4"), Hover: ui.Hex("#E5E5EA"),
-	Border: ui.Hex("#E5E5EA"), BorderStrong: ui.Hex("#D1D1D6"),
-	Text: ui.Hex("#1D1D1F"), Text2: ui.Hex("#48484A"), Text3: ui.Hex("#86868B"),
-	Accent: ui.Hex("#007AFF"), AccentHover: ui.Hex("#0066D6"), AccentText: ui.Hex("#FFFFFF"),
-	Ink: ui.Hex("#007AFF"), InkHover: ui.Hex("#0066D6"), InkText: ui.Hex("#FFFFFF"),
-	Success: ui.Hex("#248A3D"), Warning: ui.Hex("#C96A00"), Danger: ui.Hex("#D70015"),
-	Info: ui.Hex("#007AFF"), Muted: ui.Hex("#AEAEB2"),
-	Off:       ui.Hex("#8E8E93"),
-	ChartVRAM: ui.Hex("#007AFF"), ChartRAM: ui.Hex("#5856D6"), ChartDisk: ui.Hex("#248A3D"),
+	Bg: s.Hex("#FAF9F5"), Panel: s.Hex("#F5F4ED"), Card: s.Hex("#FFFFFF"),
+	Raised: s.Hex("#F0EEE6"), Hover: s.Hex("#E8E6DC"),
+	Border: s.Hex("#E8E6DC"), BorderStrong: s.Hex("#D1CFC5"),
+	Text: s.Hex("#141413"), Text2: s.Hex("#3D3D3A"), Text3: s.Hex("#73726C"),
+	Accent: s.Hex("#D97757"), AccentHover: s.Hex("#C6613F"), AccentText: s.Hex("#FFFFFF"),
+	Ink: s.Hex("#141413"), InkHover: s.Hex("#30302E"), InkText: s.Hex("#FAF9F5"),
+	Success: s.Hex("#788C5D"), Warning: s.Hex("#B5822E"), Danger: s.Hex("#BF4D43"),
+	Info: s.Hex("#6A9BCC"), Muted: s.Hex("#B0AEA5"),
+	Off:   s.Hex("#8F8D85"), // Muted is too faint for a label on ivory
+	Gauge: s.Hex("#6A9BCC"),
 }
 
-func (a *App) pal() Palette {
-	if a.themeName == "light" {
-		return lightPalette
+// pal is what the view draws with: each color shows its light or its dark side, as the
+// window's theme says, so a switch of theme runs no part of the view again.
+var pal = pairPalettes(lightPalette, darkPalette)
+
+func pairPalettes(l, d Palette) Palette {
+	m := s.LightDark
+	return Palette{
+		Bg: m(l.Bg, d.Bg), Panel: m(l.Panel, d.Panel), Card: m(l.Card, d.Card),
+		Raised: m(l.Raised, d.Raised), Hover: m(l.Hover, d.Hover),
+		Border: m(l.Border, d.Border), BorderStrong: m(l.BorderStrong, d.BorderStrong),
+		Text: m(l.Text, d.Text), Text2: m(l.Text2, d.Text2), Text3: m(l.Text3, d.Text3),
+		Accent: m(l.Accent, d.Accent), AccentHover: m(l.AccentHover, d.AccentHover), AccentText: m(l.AccentText, d.AccentText),
+		Ink: m(l.Ink, d.Ink), InkHover: m(l.InkHover, d.InkHover), InkText: m(l.InkText, d.InkText),
+		Success: m(l.Success, d.Success), Warning: m(l.Warning, d.Warning), Danger: m(l.Danger, d.Danger),
+		Info: m(l.Info, d.Info), Muted: m(l.Muted, d.Muted),
+		Off:   m(l.Off, d.Off),
+		Gauge: m(l.Gauge, d.Gauge),
 	}
-	return darkPalette
 }
 
-// applyTheme makes MyGo's own widgets (inputs, selects, dialogs, scroll bars) match.
-func applyTheme(c *ui.Context, p Palette) {
-	var t ui.Theme
-	if p.Dark {
-		t = *ui.DarkTheme()
-	} else {
-		t = *ui.LightTheme()
+// consoleTheme is the theme by its name in the settings; it makes MyGo's own widgets
+// (inputs, choices, dialogs, scroll bars) match.
+func consoleTheme(name string) *ui.Theme {
+	t, p := ui.DarkTheme(), darkPalette
+	if name == "light" {
+		t, p = ui.LightTheme(), lightPalette
 	}
 	t.Background, t.Surface, t.SurfaceHover, t.SurfacePressed = p.Bg, p.Raised, p.Hover, p.BorderStrong
 	t.Border, t.Text, t.TextMuted = p.BorderStrong, p.Text, p.Text3
@@ -90,11 +103,11 @@ func applyTheme(c *ui.Context, p Palette) {
 	t.InactiveAccent = p.Accent
 	t.Danger, t.Warning, t.Success = p.Danger, p.Warning, p.Success
 	t.Focus = p.Accent
-	t.Selection = p.Accent.Alpha(0.32)
+	t.Selection = p.Accent.Alpha(0.35)
 	t.Inverse, t.InverseText = p.Ink, p.InkText
 	t.Scrollbar = p.BorderStrong
 	t.Radius = 8
-	t.FontSize = 13
+	t.FontSize = 14
 	t.Font = fontSans
-	c.SetTheme(&t)
+	return t
 }

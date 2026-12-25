@@ -2,8 +2,10 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -13,7 +15,7 @@ type gpuChoice struct {
 
 // Reference observations, not live quotes. A100 may fall back from high RAM to
 // standard (80 to 40 GB); the same fallback also changes T4's rate. See docs/gpu-reference.md.
-var gpuChoices = []gpuChoice{
+var gpuChoiceList = []gpuChoice{
 	{"G4", "96 GB", "10.1"},
 	{"H100", "80 GB", "18.0"},
 	{"A100", "40/80 GB", "5.3–8.9"},
@@ -25,275 +27,283 @@ func (g gpuChoice) label() string {
 	return fmt.Sprintf("%s · %s 显存 · 约 %s CU/h", g.ID, g.VRAM, g.CUPerHour)
 }
 
-var idleChoices = []int{15, 30, 60, 0}
-
-var wakeRetryAttemptChoices = []struct {
-	val   int
-	label string
-}{
-	{1, "不重试"},
-	{5, "5 次"},
-	{10, "10 次"},
-	{30, "30 次"},
-	{0, "持续重试"},
+func gpuChoiceFor(id string) gpuChoice {
+	for _, g := range gpuChoiceList {
+		if g.ID == id {
+			return g
+		}
+	}
+	return gpuChoiceList[0]
 }
 
-var wakeRetryIntervalChoices = []struct {
-	val   int
-	label string
-}{
-	{5, "5 秒"},
-	{15, "15 秒"},
-	{30, "30 秒"},
-	{60, "60 秒"},
+var gpuChoices = []string{"G4", "H100", "A100", "L4", "T4"}
+
+// gpuOptions are gpuChoices with their memory and reference CU/h, kept compact so the row
+// fits a 1024px window. (An A100 comes in two sizes; the bridge asks for the larger first.)
+var gpuOptions = []option{
+	{"G4", "96 GB · ~10.1 CU/h"},
+	{"H100", "80 GB · ~18.0 CU/h"},
+	{"A100", "40/80 GB · ~5.3–8.9"},
+	{"L4", "24 GB · ~1.5–1.7"},
+	{"T4", "16 GB · ~1.1–1.3"},
 }
+
+var idleChoices = []int{15, 30, 60}
 
 // connectionPage is what is set up now and then: the runtime, where its server is, when
 // it is released, and the addresses of the ways in. The steps of a session (wake, load,
 // chat, release) are in the top bar and the account at the foot of the left rail.
-func (a *App) connectionPage(c *ui.Context, p Palette) {
-	pageHeader(c, p, "连接", "云端实例、服务地址、自动释放和接入地址。")
-	a.runtimeCard(c, p)
-	a.serverCard(c, p)
-	a.idleCard(c, p)
-	a.urlsCard(c, p)
+func (a *App) connectionPage() {
+	a.pageHeader("连接", is("云端实例、GPU 留多久、服务地址和接入地址。"))
+	a.runtimeCard()
+	a.keepCard()
+	a.serverCard()
+	a.urlsCard()
 }
 
-func (a *App) runtimeCard(c *ui.Context, p Palette) ui.Element {
-	return card(c, p, 1, "云端实例", "机房由 Google 按空闲分配，不能指定", nil, func() {
-		code, region := regionOf(a.acct.Endpoint)
-		ui.Row(c).Wrap().GapX(32).GapY(12).Children(func() {
-			metric(c, p, "运行中的实例", fmt.Sprintf("%d 台", a.acct.Active), "", 20, p.Text)
-			loc := "—"
-			if code != "" {
-				loc = strings.TrimSpace(region + " " + code)
-			}
-			metric(c, p, "机房", loc, "", 20, p.Text)
-			acc := a.acct.Accel
-			if acc == "" {
-				acc = "—"
-			}
-			metric(c, p, "GPU", acc, "", 20, p.Text)
-		})
-		ui.Text(c, "唤醒时申请的 GPU").FontSize(12).TextColor(p.Text3)
-		idx := 0
-		names := make([]string, len(gpuChoices))
-		for i, g := range gpuChoices {
-			names[i] = g.ID
-			if g.ID == a.gpu {
-				idx = i
-			}
-		}
-		if ui.Segmented(c, &idx, names...).Label("GPU 型号").Changed() {
-			a.setGPU(gpuChoices[idx].ID)
-		}
-		ui.Text(c, gpuChoices[idx].label()).FontSize(13).TextColor(p.Text2)
-		ui.Text(c, "参考费率会随账号、规格和时间变化，以运行后的算力账单为准；可用显存略低于标称容量。").
-			FontSize(12).TextColor(p.Text3)
-		ui.Text(c, "无空闲 GPU 时自动重试").FontSize(12).TextColor(p.Text3)
-		attIdx := 2 // default 10 次
-		attLabels := make([]string, len(wakeRetryAttemptChoices))
-		for i, ch := range wakeRetryAttemptChoices {
-			attLabels[i] = ch.label
-			if ch.val == a.wakeRetryAttempts {
-				attIdx = i
-			}
-		}
-		if ui.Segmented(c.Key("wake-retry-attempts"), &attIdx, attLabels...).Label("无卡重试次数").Changed() {
-			a.setWakeRetry(wakeRetryAttemptChoices[attIdx].val, a.wakeRetryInterval)
-		}
-		if a.wakeRetryAttempts != 1 {
-			intIdx := 1 // default 15 秒
-			intLabels := make([]string, len(wakeRetryIntervalChoices))
-			for i, ch := range wakeRetryIntervalChoices {
-				intLabels[i] = ch.label
-				if ch.val == a.wakeRetryInterval {
-					intIdx = i
-				}
-			}
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
-				ui.Text(c, "重试间隔").FontSize(12).TextColor(p.Text3)
-				if ui.Segmented(c.Key("wake-retry-interval"), &intIdx, intLabels...).Label("重试间隔").Changed() {
-					a.setWakeRetry(a.wakeRetryAttempts, wakeRetryIntervalChoices[intIdx].val)
+// option is one of a choice: its name, and what there is to know of it, if anything.
+type option struct{ name, note string }
+
+// choiceGlide is the identity of a choice's highlight, which slides from the option left to
+// the one chosen, as the left rail's does.
+type choiceGlide struct{ of string }
+
+var (
+	choiceRow  = s.Of(s.AlignSelf(s.Start), s.Padding(3), s.Gap(2), s.Radius(12), s.Background(pal.Panel), themeMotion)
+	choiceItem = s.Of(s.Direction(s.Vertical), s.Align(s.Center), s.Justify(s.Center), s.Gap(1), s.Padding(7, 18), s.MinWidth(76),
+		s.Radius(9), s.Cursor(s.CursorPointer), s.TextColor(pal.Text2), s.Hover(s.TextColor(pal.Text)), s.Checked(s.TextColor(pal.Text)), colorMotion)
+)
+
+// choice is a labeled row of options of which one is chosen: at reads which from the state,
+// and choose hears of the user choosing another.
+func (a *App) choice(label string, options []option, at func() int, choose func(int)) {
+	sel := ui.NewSignal(ui.Untrack(at))
+	ui.Watch(a.follow(at), func(i, _ int) { sel.Set(i) })
+	glide := ui.Animate(&ui.Transition{Match: choiceGlide{label}, Animation: springPop, Position: true, Size: true, Colors: true})
+	parts := ui.SegmentedBase(sel)
+	parts.Group.Style(choiceRow).Label(label).OnChange(a.on(func() { choose(sel.Peek()) })).Children(func() {
+		for i, o := range options {
+			chosen := func() bool { return sel.Get() == i }
+			parts.Segment().Style(choiceItem).Label(o.name).Children(func() {
+				ui.Show(chosen, func() {
+					ui.Box().Style(s.Position(s.Absolute), s.Size(s.Fill), s.ZIndex(-1), s.Radius(9), s.Background(pal.Hover), glide).IgnoreInput(true)
+				})
+				ui.Text(o.name).Style(s.FontSize(13), s.FontWeight(600), s.NoWrap(true))
+				if o.note != "" {
+					words(o.note, 11, pal.Text3, s.When(chosen, s.TextColor(pal.Accent)), s.MaxWidth(300), s.SingleLine(true), colorMotion).Tooltip(o.note)
 				}
 			})
 		}
-		ui.Row(c).Gap(8).Wrap().Children(func() {
-			label := "唤醒实例并部署"
-			if a.waking {
-				label = "唤醒部署中…"
-			} else if a.acct.Active > 0 {
-				label = "重新部署服务端"
-			}
-			off := a.wakeOff()
-			if a.waking {
-				off = "正在唤醒并部署"
-			}
-			wake := outlineButton(c.Key("wake-page"), p, label)
-			if off == "" {
-				wake.Tooltip("已有实例时复用同一台机器，只重启服务端；:8081 上的模型不受影响")
-			}
-			act(wake, p, off, a.wake)
-			if a.waking {
-				outlineButton(c.Key("cancel-wake-page"), p, "取消唤醒").
-					Tooltip("立即停止本次申请或重试").OnClick(a.cancelWake)
-			}
+	})
+}
+
+// field is the look of a text input that holds an address or a code.
+var field = s.Of(s.Font(fontMono), s.FontSize(13))
+
+func (a *App) runtimeCard() {
+	card(1, "云端实例", "机房由 Google 按空闲分配，不能指定", nil, func() {
+		ui.Row().Style(s.Wrap(true), s.GapX(32), s.GapY(12), s.Align(s.Start)).Children(func() {
+			a.metric("运行中的实例", 20, func() reading { return reading{value: fmt.Sprintf("%d 台", a.acct.Active), col: pal.Text} })
+			a.metric("机房", 20, func() reading {
+				if code, region := regionOf(a.acct.Endpoint); code != "" {
+					return reading{value: strings.TrimSpace(region + " " + code), col: pal.Text}
+				}
+				return reading{value: "—", col: pal.Text}
+			})
+			a.metric("GPU", 20, func() reading {
+				if a.acct.Accel == "" {
+					return reading{value: "—", col: pal.Text}
+				}
+				return reading{value: a.acct.Accel, col: pal.Text}
+			})
+		})
+		ui.Column().Style(s.Gap(8)).Children(func() {
+			// A grab holds on to the GPU it set out for: what is chosen now is for the next.
+			words(a.follow(func() string {
+				if a.waking {
+					return "下次申请的 GPU"
+				}
+				return "申请哪种 GPU"
+			}), 12, pal.Text3)
+			a.choice("GPU 型号", gpuOptions, func() int { return max(0, slices.Index(gpuChoices, a.gpu)) },
+				func(i int) { a.setGPU(gpuChoices[i]) })
+			words(a.follow(func() string { return gpuChoiceFor(a.gpu).label() }), 13, pal.Text2)
+			words("参考费率会随账号、规格和时间变化，以运行后的算力账单为准；可用显存略低于标称容量。", 12, pal.Text3)
+		})
+		a.wakeLoadChoice()
+		ui.Row().Style(s.Gap(8), s.Wrap(true)).Children(func() {
+			a.button(a.follow(func() string {
+				switch {
+				case a.waking && a.grab == nil:
+					return "唤醒部署中…"
+				case a.acct.Active > 0:
+					return "重新部署服务端"
+				}
+				return "唤醒实例并部署"
+			}), button{off: func() string {
+				switch {
+				case a.grab != nil:
+					return "正在抢机器，抢到会自动部署"
+				case a.waking:
+					return "正在唤醒并部署"
+				}
+				return a.redeployOff()
+			}, tip: is("已有实例时复用同一台机器，只重启服务端；:8081 上的模型不受影响"), do: a.wake})
+			ui.Show(a.follow(func() bool { return a.grab != nil }), func() { a.stopGrabButton() }, func() {
+				a.grabButton(func() string { return "抢 " + a.gpu })
+			})
 		})
 	})
 }
 
-func (a *App) serverCard(c *ui.Context, p Palette) {
-	card(c, p, 2, "服务地址", "云端服务端的公网地址；丢了会自动从云端找回", nil, func() {
-		ui.Row(c).Gap(8).Children(func() {
-			in := ui.TextInput(c.Key("url"), &a.urlDraft).Placeholder("https://xxxx.gradio.live（留空点「找回」）").
-				Font(fontMono).FontSize(13).Grow(1).Shrink(1).MinWidth(120).Label("服务地址")
-			if in.Submitted() {
-				a.setServerURL(a.urlDraft, true)
-			}
-			outlineButton(c.Key("connect"), p, "连接").OnClick(func() {
-				if strings.TrimSpace(a.urlDraft) == "" {
+func (a *App) serverCard() {
+	card(3, "服务地址", "云端服务端的公网地址；丢了会自动从云端找回", nil, func() {
+		ui.Row().Style(s.Gap(8)).Children(func() {
+			ui.TextInput(a.urlDraft).Placeholder("https://xxxx.gradio.live（留空点「找回」）").
+				OnSubmit(a.on(func() { a.setServerURL(a.urlDraft.Peek(), true) })).
+				Style(field, s.Grow(1), s.Shrink(1), s.MinWidth(120)).Label("服务地址")
+			a.button("连接", button{do: func() {
+				if url := a.urlDraft.Peek(); strings.TrimSpace(url) == "" {
 					a.discover(true)
 				} else {
-					a.setServerURL(a.urlDraft, true)
+					a.setServerURL(url, true)
 				}
-			})
-			off := ""
-			if a.discovering {
-				off = "正在从云端找回…"
+			}})
+			a.button("从云端找回", button{off: func() string {
+				if a.discovering {
+					return "正在从云端找回…"
+				}
+				return ""
+			}, do: func() { a.discover(true) }})
+		})
+		state := func() (s.Color, string) {
+			switch {
+			case a.connected:
+				return pal.Success, "已连接"
+			case a.discovering:
+				return pal.Warning, "正在从云端找回…"
+			case a.serverURL == "":
+				return pal.Muted, "没有地址"
 			}
-			act(outlineButton(c.Key("discover"), p, "从云端找回"), p, off, func() { a.discover(true) })
-		})
-		var col ui.Color
-		var text string
-		switch {
-		case a.connected:
-			col, text = p.Success, "已连接"
-		case a.discovering:
-			col, text = p.Warning, "正在从云端找回…"
-		case a.serverURL == "":
-			col, text = p.Muted, "没有地址"
-		default:
-			col, text = p.Danger, fmt.Sprintf("连不上（已失败 %d 次）", a.failures)
+			return pal.Danger, fmt.Sprintf("连不上（已失败 %d 次）", a.failures)
 		}
-		ui.Row(c).Gap(8).Children(func() {
-			statusDot(c, col, 7, a.discovering)
-			ui.Text(c, text).FontSize(13).TextColor(p.Text2).ContentTransition(crossfade)
+		ui.Row().Style(s.Gap(8)).Children(func() {
+			a.statusDot(func() s.Color { col, _ := state(); return col }, 7, func() bool { return a.discovering })
+			words(a.follow(func() string { _, text := state(); return text }), 13, pal.Text2).ContentTransition(crossfade)
 		})
+		a.serverVersionRow()
 	})
 }
 
-func (a *App) idleCard(c *ui.Context, p Palette) {
-	card(c, p, 3, "自动释放", "闲置这么久没人用就释放实例，网页 / Magpie / MCP 的对话都算在用", nil, func() {
-		labels := []string{"15 分钟", "30 分钟", "60 分钟", "关闭"}
-		idx := 1
-		for i, m := range idleChoices {
-			if m == a.idleMin {
-				idx = i
-			}
-		}
-		if ui.Segmented(c, &idx, labels...).Label("自动释放").Changed() {
-			a.setIdle(idleChoices[idx])
-		}
-		if a.idleMin == 0 {
-			ui.Text(c.Key("idle-off"), "关闭后会一直计费直到你手动释放（后台保活最多撑 24 小时）。").FontSize(13).TextColor(p.Warning).
-				Transition(rowMotion)
-		}
-	})
-}
+var (
+	accessModeOptions = []option{{"Tailscale", ""}, {"Cloudflare Tunnel", ""}}
+	cfTSModeOptions   = []option{{"仅用 Cloudflare", "跳过 Tailscale"}, {"与 Tailscale 并存", ""}}
+)
 
-func (a *App) urlsCard(c *ui.Context, p Palette) {
-	sub := "网页对话与 API 走 Tailscale Service；MCP 桥在本机"
-	if a.accessMode == "cloudflare" {
-		sub = "通过 Cloudflare Named Tunnel 暴露公网 HTTPS，客户端免装 Tailscale"
-	}
-	card(c, p, 4, "接入地址", sub, nil, func() {
-		modeIdx := 0
-		if a.accessMode == "cloudflare" {
-			modeIdx = 1
-		}
-		if ui.Segmented(c.Key("access-mode"), &modeIdx, "Tailscale", "Cloudflare Tunnel").Label("接入方式").Changed() {
-			if modeIdx == 1 {
+func (a *App) urlsCard() {
+	card(4, "接入地址", "网页对话与 API 可走 Tailscale Service 或 Cloudflare Tunnel；MCP 桥在本机", nil, func() {
+		a.choice("接入方式", accessModeOptions, func() int {
+			if a.accessMode == "cloudflare" {
+				return 1
+			}
+			return 0
+		}, func(i int) {
+			if i == 1 {
 				a.setAccessMode("cloudflare")
 			} else {
 				a.setAccessMode("tailscale")
 			}
-		}
-		field := func(label, key, hint string, v *string) {
-			ui.Column(c).Gap(6).Children(func() {
-				ui.Text(c, label).FontSize(12).TextColor(p.Text3)
-				ui.TextInput(c.Key(key), v).Placeholder(hint).Font(fontMono).FontSize(13).Label(label)
+		})
+		input := func(label string, hint func() string, v *ui.Signal[string]) {
+			ui.Column().Style(s.Gap(6)).Children(func() {
+				words(label, 12, pal.Text3)
+				ui.TextInput(v).Placeholder(hint).Style(field).Label(label)
 			})
 		}
-		if a.accessMode == "cloudflare" {
-			field("Cloudflare 公网地址", "cf-url", "https://llm.example.com（在 Cloudflare Zero Trust 指向 http://127.0.0.1:8081）", &a.cfURL)
-			tokHint := "粘贴 Cloudflare Zero Trust 生成的 Tunnel Token（仅保存在本机 0600 文件）"
-			if a.cfTokenSet {
-				tokHint = "已配置 Tunnel Token（留空保留原值，粘贴新值可覆盖）"
-			}
-			field("Tunnel Token", "cf-token", tokHint, &a.cfTokenDraft)
-			keyHint := "强烈建议开启：公网访问时的 Bearer API Key（可点下方「生成 Key」）"
-			if a.cfAPIKeySet {
-				keyHint = "已配置 API Key（留空保留原值，粘贴新值可覆盖）"
-			}
-			field("公网 API Key", "cf-apikey", keyHint, &a.cfAPIKeyDraft)
-			tsModeIdx := 0
-			if !a.cfDisableTailscale {
-				tsModeIdx = 1
-			}
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
-				ui.Text(c, "Tailscale").FontSize(12).TextColor(p.Text3)
-				if ui.Segmented(c.Key("cf-ts-mode"), &tsModeIdx, "仅用 Cloudflare（跳过 Tailscale）", "与 Tailscale 并存").Label("Tailscale 模式").Changed() {
-					a.cfDisableTailscale = tsModeIdx == 0
-				}
-			})
-			if a.connected && a.status != nil && a.status.Cloudflare != nil {
-				cf := a.status.Cloudflare
-				col, txt := p.Muted, "云端未启用 Cloudflare Tunnel"
-				switch {
-				case cf.Error != "":
-					col, txt = p.Danger, "云端异常："+cf.Error
-				case cf.Running:
-					col, txt = p.Success, fmt.Sprintf("云端 cloudflared 运行中 (PID %d)", cf.PID)
-					if cf.LLMAuthActive != nil && !*cf.LLMAuthActive {
-						col, txt = p.Warning, txt+" · 当前运行中的模型未开启 API Key，请重新加载模型"
+		ui.Show(a.follow(func() bool { return a.accessMode == "cloudflare" }), func() {
+			ui.Column().Style(s.Gap(12)).Children(func() {
+				input("Cloudflare 公网地址", is("https://llm.example.com（在 Cloudflare Zero Trust 指向 http://127.0.0.1:8081）"), a.cfURL)
+				input("Tunnel Token", a.follow(func() string {
+					if a.cfTokenSet {
+						return "已配置 Tunnel Token（留空保留原值，粘贴新值可覆盖）"
 					}
-				case cf.Enabled && !cf.Configured:
-					col, txt = p.Warning, "已开启但缺少 Tunnel Token"
-				case cf.Enabled:
-					col, txt = p.Warning, "云端 cloudflared 启动中或未运行"
-				}
-				ui.Row(c).Gap(8).Children(func() {
-					statusDot(c, col, 7, a.cfSaving)
-					ui.Text(c, txt).FontSize(13).TextColor(p.Text2)
+					return "粘贴 Cloudflare Zero Trust 生成的 Tunnel Token（仅保存在本机 0600 文件）"
+				}), a.cfTokenDraft)
+				input("公网 API Key", a.follow(func() string {
+					if a.cfAPIKeySet {
+						return "已配置 API Key（留空保留原值，粘贴新值可覆盖）"
+					}
+					return "强烈建议开启：公网访问时的 Bearer API Key（可点下方「生成 API Key」）"
+				}), a.cfAPIKeyDraft)
+				ui.Column().Style(s.Gap(6)).Children(func() {
+					words("Tailscale", 12, pal.Text3)
+					a.choice("Tailscale 模式", cfTSModeOptions, func() int {
+						if a.cfDisableTailscale {
+							return 0
+						}
+						return 1
+					}, func(i int) {
+						a.cfDisableTailscale = i == 0
+					})
 				})
-			}
-			ui.Row(c).Gap(8).Wrap().Children(func() {
-				saveLabel := "保存并应用"
-				if a.cfSaving {
-					saveLabel = "应用中…"
-				}
-				off := ""
-				if a.cfSaving {
-					off = "正在下发配置"
-				}
-				act(outlineButton(c.Key("save-cf"), p, saveLabel), p, off, a.saveCloudflareSettings)
-				outlineButton(c.Key("gen-cf-key"), p, "生成 API Key").
-					Tooltip("生成高强度随机 API Key 并复制到剪贴板").OnClick(a.generateCloudflareAPIKey)
-				if a.cfAPIKeySet {
-					outlineButton(c.Key("copy-cf-key"), p, "复制 API Key").OnClick(a.copyCloudflareAPIKey)
-				}
+				ui.Show(a.follow(func() bool { return a.connected && a.status != nil && a.status.Cloudflare != nil }), func() {
+					cfState := func() (s.Color, string) {
+						if a.status == nil || a.status.Cloudflare == nil {
+							return pal.Muted, ""
+						}
+						cf := a.status.Cloudflare
+						switch {
+						case cf.Error != "":
+							return pal.Danger, "云端异常：" + cf.Error
+						case cf.Running:
+							txt := fmt.Sprintf("云端 cloudflared 运行中 (PID %d)", cf.PID)
+							if cf.LLMAuthActive != nil && !*cf.LLMAuthActive {
+								return pal.Warning, txt + " · 当前运行中的模型未开启 API Key，请重新加载模型"
+							}
+							return pal.Success, txt
+						case cf.Enabled && !cf.Configured:
+							return pal.Warning, "已开启但缺少 Tunnel Token"
+						case cf.Enabled:
+							return pal.Warning, "云端 cloudflared 启动中或未运行"
+						}
+						return pal.Muted, "云端未启用 Cloudflare Tunnel"
+					}
+					ui.Row().Style(s.Gap(8)).Children(func() {
+						a.statusDot(func() s.Color { col, _ := cfState(); return col }, 7, func() bool { return a.cfSaving })
+						words(a.follow(func() string { _, text := cfState(); return text }), 13, pal.Text2).ContentTransition(crossfade)
+					})
+				})
+				ui.Row().Style(s.Gap(8), s.Wrap(true)).Children(func() {
+					a.button(a.follow(func() string {
+						if a.cfSaving {
+							return "应用中…"
+						}
+						return "保存并应用"
+					}), button{off: func() string {
+						if a.cfSaving {
+							return "正在下发配置"
+						}
+						return ""
+					}, do: a.saveCloudflareSettings})
+					a.button("生成 API Key", button{tip: is("生成高强度随机 API Key 并复制到剪贴板"), do: a.generateCloudflareAPIKey})
+					ui.Show(a.follow(func() bool { return a.cfAPIKeySet }), func() {
+						a.button("复制 API Key", button{do: a.copyCloudflareAPIKey})
+					})
+				})
 			})
-			return
-		}
-		field("Tailscale Service 地址", "ts", "http://qwen.<tailnet>.ts.net:443", &a.tsURL)
-		field("本机 MCP 桥", "mcp", "http://127.0.0.1:3426", &a.mcpURL)
-		field("工作目录", "root", `C:\Users\…\Documents`, &a.mcpRoot)
-		ui.Row(c).Gap(8).Children(func() {
-			outlineButton(c.Key("save-urls"), p, "保存").OnClick(func() {
-				a.saveAccessURLs()
-				a.flash("已保存接入地址")
+		}, func() {
+			ui.Column().Style(s.Gap(12)).Children(func() {
+				input("Tailscale Service 地址", is("http://qwen.<tailnet>.ts.net:443"), a.tsURL)
+				input("本机 MCP 桥", is("http://127.0.0.1:3426"), a.mcpURL)
+				input("工作目录", is(`C:\Users\…\Documents`), a.mcpRoot)
+				ui.Row().Style(s.Gap(8)).Children(func() {
+					a.button("保存", button{do: func() {
+						a.saveAccessURLs()
+						a.flash("已保存接入地址")
+					}})
+					a.button("打开工作目录", button{do: func() { a.openFolder(a.mcpRoot.Peek()) }})
+				})
 			})
-			outlineButton(c.Key("open-root"), p, "打开工作目录").OnClick(func() { a.openFolder(a.mcpRoot) })
 		})
 	})
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -25,18 +26,34 @@ func main() {
 	if !mygo.App.RequestSingleInstanceLock() {
 		return
 	}
+	if slices.Contains(os.Args[1:], hotswapFlag) {
+		return // nothing was running to hand off
+	}
 	app := newApp(findPaths())
 	app.live = true
 	app.setVersion(mygo.App.Version())
 	writeInstallAnchor(app.paths) // only the real start: tests build Paths of their own
-	mygo.App.OnSecondInstance(func([]string, string) { app.showWindow() })
+	mygo.App.OnSecondInstance(func(args []string, _ string) {
+		if slices.Contains(args, hotswapFlag) {
+			app.writeHotswap()
+			app.leave()
+			return
+		}
+		if slices.Contains(args, backgroundFlag) { // the keeper has a reminder, and here is who shows it
+			go app.ensureKeeper()
+			return
+		}
+		app.showWindow()
+	})
 	mygo.App.OnActivate(func(bool) { app.showWindow() })
 	// Registering a listener keeps the app running in the tray when the window closes.
 	mygo.App.OnWindowAllClosed(func() {})
 	mygo.App.WhenReady(func() {
 		app.makeAppMenu()
 		app.makeTray()
-		app.showWindow()
+		if !slices.Contains(os.Args, backgroundFlag) {
+			app.showWindow()
+		}
 		go app.run()
 	})
 	if err := mygo.App.Run(); err != nil {
@@ -51,7 +68,7 @@ func (a *App) makeAppMenu() {
 	act := func(label, accel string, fn func()) *mygo.MenuItem {
 		return &mygo.MenuItem{Label: label, Accelerator: accel, Click: func(*mygo.MenuItem, *mygo.Window) {
 			a.showWindow()
-			fn()
+			a.apply(fn)
 		}}
 	}
 	mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
@@ -68,8 +85,8 @@ func (a *App) makeAppMenu() {
 					a.logsAlert = false
 				}),
 				act("刷新状态", "CmdOrCtrl+R", func() {
-					a.once("acct", a.refreshAccount)
-					a.toast, a.toastAt = "正在刷新状态…", a.now()
+					a.requestAccount()
+					a.say("正在刷新状态…", nil)
 				}),
 				mygo.Separator(),
 				act("切换深色 / 浅色外观", "CmdOrCtrl+Shift+T", func() {
@@ -101,22 +118,9 @@ func (a *App) makeAppMenu() {
 }
 
 func (a *App) makeTray() {
-	item := func(label string, fn func()) *mygo.MenuItem {
-		return &mygo.MenuItem{Label: label, Click: func(*mygo.MenuItem, *mygo.Window) { fn() }}
-	}
-	menu := mygo.NewMenu([]*mygo.MenuItem{
-		item("打开 Colab-yoga", a.showWindow),
-		item("打开网页对话", a.openWeb),
-		item("续时", a.touch),
-		item("释放全部实例…", func() {
-			// Never release from the tray directly: show the window and its confirmation.
-			a.showWindow()
-			a.page, a.askRelease = "dashboard", true
-		}),
-		mygo.Separator(),
-		item("退出（GPU 由后台保活照常管理）", func() { mygo.App.Quit() }),
-	})
-	t, err := mygo.NewTray(mygo.TrayOptions{ID: "colab-yoga", Icon: trayIcon, ToolTip: "Colab-yoga", Menu: menu})
+	state := a.trayState()
+	a.menu = a.newTrayMenu(state)
+	t, err := mygo.NewTray(mygo.TrayOptions{ID: "colab-yoga", Icon: trayIcon, ToolTip: a.trayTip(state.text), Menu: a.menu.snapshot()})
 	if err != nil {
 		log.Printf("tray: %v", err)
 		return
@@ -139,9 +143,9 @@ func (a *App) showWindow() {
 		a.win.Focus()
 		return
 	}
-	bg := "#1C1C1E"
+	bg := "#1F1E1D"
 	if a.themeName == "light" {
-		bg = "#F5F5F7"
+		bg = "#FAF9F5"
 	}
 	// A fixed 1440x900 overflowed a 1440x900 laptop screen (the taskbar takes part of
 	// it): fit the restored size to the work area, open maximized the first time, and
@@ -163,8 +167,7 @@ func (a *App) showWindow() {
 	}
 	if runtime.GOOS == "darwin" {
 		opts.TitleBarStyle = mygo.TitleBarHiddenInset
-		opts.TrafficLightPosition = &mygo.Point{X: 16, Y: 19}
-		opts.Vibrancy = mygo.VibrancySidebar
+		opts.TrafficLightPosition = &mygo.Point{X: 16, Y: 22}
 	}
 	win := mygo.NewWindow(opts)
 	a.win = win

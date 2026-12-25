@@ -4,9 +4,12 @@ package main
 // colab-gpu-llm-service's colab_kernel.py): one entry per model, keyed by its slug, with the
 // `alias` llama-server reports and the shard `files` whose sizes add up to the download.
 // An entry may carry a display `name`, `tags` and a `note`; without them the model shows
-// its alias and the summed size. The console knows no model of its own.
+// its alias and the summed size, and `base` the original model it was made from: versions of
+// one original are shown together. The console knows no model of its own.
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,11 +22,14 @@ import (
 // Model is a colab_kernel LLM the console can run on :8081.
 type Model struct {
 	ID, Name, Alias string
+	Engine          string // "llamacpp" or "strata"; "" when omitted by older runners
 	SizeGB          float64
 	MinVRAMGB       float64
 	HasAPIKey       bool
 	Tags            []string
 	Note            string
+	Base            string // the original model's repository; "" when nobody knows
+	Added           bool   // from a link: removing it forgets it, where another can be put back
 }
 
 // Runner is what the console reads from one runners entry. The entry's script (`code`,
@@ -31,12 +37,14 @@ type Model struct {
 // API key is set; the key itself is never kept in memory.
 type Runner struct {
 	ID, Alias, Title string
-	Name, Note       string
+	Engine           string
+	Name, Note, Base string
 	Tags             []string
 	SizeBytes        float64
 	MinVRAMMiB       int
 	HasAPIKey        bool
 	FQDN             string
+	Added            bool
 }
 
 var (
@@ -138,6 +146,7 @@ func readRunners(path string) ([]Runner, error) {
 		}
 		var e struct {
 			Slug       string   `json:"slug"`
+			Engine     string   `json:"engine"`
 			Alias      string   `json:"alias"`
 			Title      string   `json:"title"`
 			Name       string   `json:"name"`
@@ -145,6 +154,8 @@ func readRunners(path string) ([]Runner, error) {
 			Tags       []string `json:"tags"`
 			MinVRAMMiB int      `json:"min_vram_mib"`
 			Code       string   `json:"code"`
+			Base       string   `json:"base"`
+			Added      bool     `json:"added"`
 			Files      []struct {
 				Size float64 `json:"size"`
 			} `json:"files"`
@@ -152,9 +163,9 @@ func readRunners(path string) ([]Runner, error) {
 		if json.Unmarshal(raw, &e) != nil {
 			continue
 		}
-		r := Runner{ID: strings.TrimSpace(e.Slug), Alias: strings.TrimSpace(e.Alias), Title: e.Title,
-			Name: strings.TrimSpace(e.Name), Note: e.Note, Tags: e.Tags, MinVRAMMiB: e.MinVRAMMiB,
-			HasAPIKey: apiKeyIn(e.Code) != "", FQDN: fqdnIn(e.Code)}
+		r := Runner{ID: strings.TrimSpace(e.Slug), Engine: strings.TrimSpace(e.Engine), Alias: strings.TrimSpace(e.Alias), Title: e.Title,
+			Name: strings.TrimSpace(e.Name), Note: e.Note, Base: strings.TrimSpace(e.Base), Tags: e.Tags,
+			MinVRAMMiB: e.MinVRAMMiB, HasAPIKey: apiKeyIn(e.Code) != "", FQDN: fqdnIn(e.Code), Added: e.Added}
 		if r.ID == "" {
 			r.ID = strings.TrimSpace(key)
 		}
@@ -170,12 +181,13 @@ func readRunners(path string) ([]Runner, error) {
 }
 
 // catalogFrom is the model list for these runners: an entry's own name, tags and note when
-// it has them, else its alias; the size is summed from its files.
+// it has them, else its alias; the size is summed from its files. Versions of one original
+// stand next to each other, where the first of them is in the file.
 func catalogFrom(runners []Runner) []Model {
 	var out []Model
 	for _, r := range runners {
-		m := Model{ID: r.ID, Name: r.Name, Alias: r.Alias, SizeGB: r.SizeBytes / 1e9,
-			HasAPIKey: r.HasAPIKey, Tags: r.Tags, Note: r.Note}
+		m := Model{ID: r.ID, Engine: r.Engine, Name: r.Name, Alias: r.Alias, SizeGB: r.SizeBytes / 1e9,
+			HasAPIKey: r.HasAPIKey, Tags: r.Tags, Note: r.Note, Base: r.Base, Added: r.Added}
 		if r.MinVRAMMiB > 0 {
 			m.MinVRAMGB = float64(r.MinVRAMMiB) / 1024
 		}
@@ -187,7 +199,11 @@ func catalogFrom(runners []Runner) []Model {
 		}
 		out = append(out, m)
 	}
-	return out
+	var together []Model
+	for _, g := range groupModels(out) {
+		together = append(together, g.Models...)
+	}
+	return together
 }
 
 // modelVRAMShortage reports why m cannot load on a GPU with vramTotalGB of VRAM, or "" when
@@ -200,6 +216,63 @@ func modelVRAMShortage(m *Model, vramTotalGB float64) string {
 		return fmt.Sprintf("当前显存 %.0f GB，需 ≥%.0f GB", vramTotalGB, math.Ceil(m.MinVRAMGB))
 	}
 	return ""
+}
+
+// modelGroup is the versions of one original model: its quantisations and fine-tunes.
+type modelGroup struct {
+	Key, Name string
+	Models    []Model
+}
+
+// groupModels puts the models of one original together, in the order the originals first
+// appear. A model of an unknown original is a group by itself.
+func groupModels(models []Model) []modelGroup {
+	var out []modelGroup
+	at := map[string]int{}
+	for _, m := range models {
+		key := strings.ToLower(m.Base)
+		if key == "" {
+			key = " " + m.ID // no repository has a space in its name
+		}
+		i, known := at[key]
+		if !known {
+			i = len(out)
+			at[key] = i
+			name := m.Base[strings.LastIndex(m.Base, "/")+1:]
+			out = append(out, modelGroup{Key: key, Name: strings.TrimSuffix(name, "-Base")})
+		}
+		out[i].Models = append(out[i].Models, m)
+	}
+	return out
+}
+
+func groupKey(g modelGroup) string { return g.Key }
+
+func (g modelGroup) label() string {
+	if len(g.Models) == 1 || g.Name == "" {
+		return g.Models[0].Name
+	}
+	return g.Name
+}
+
+// versionName is what tells a model from the others of its group: its name without the
+// original's, which stands above them. A name that does not start with that stays whole.
+func versionName(group, name string) string {
+	if group == "" || len(name) <= len(group) || !strings.EqualFold(name[:len(group)], group) {
+		return name
+	}
+	rest := name[len(group):]
+	if !strings.ContainsRune(" -_·(", []rune(rest)[0]) { // "M-3" is no part of "M-35B"
+		return name
+	}
+	rest = strings.TrimLeft(rest, " -_·")
+	if inner, ok := strings.CutPrefix(rest, "("); ok && strings.Index(inner, ")") == len(inner)-1 {
+		rest = inner[:len(inner)-1]
+	}
+	if rest == "" {
+		return name
+	}
+	return rest
 }
 
 // tailnetURLFrom is the access address the runners publish, from the first runner that
@@ -244,6 +317,16 @@ func loadCatalog(p Paths, last runnersSig) (models []Model, tsURL string, sig ru
 	return catalogFrom(runners), tailnetURLFrom(runners), sig, true
 }
 
+// fileSHA names a file by its content, as the server does with its copy of the list.
+func fileSHA(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])[:16]
+}
+
 type runnersSig struct {
 	path    string
 	size    int64
@@ -284,11 +367,9 @@ func (a *App) reloadCatalog() {
 	if !changed {
 		return
 	}
-	a.catalog, a.catalogSig = models, sig
-	if a.tsURL == "" && ts != "" {
-		a.tsURL = ts
+	a.listChanged = a.catalogSHA != ""
+	a.catalog, a.catalogSig, a.catalogSHA = models, sig, fileSHA(sig.path)
+	if a.tsURL.Peek() == "" && ts != "" {
+		a.tsURL.Set(ts)
 	}
 }
-
-// noModelsHint is shown where the model list would be when there is none.
-const noModelsHint = "没有找到模型清单 colab_kernel_runners.json。在 colab-gpu-llm-service 里运行 python -X utf8 scripts/colab_kernel.py --all，会自动写入 %LOCALAPPDATA%\\Colab-yoga\\colab_kernel_runners.json（macOS 为 ~/Library/Application Support/Colab-yoga/colab_kernel_runners.json；免安装包解压到任意目录都能自动识别，也可以放到 Colab-yoga.exe / Colab-yoga.app 旁边）。"

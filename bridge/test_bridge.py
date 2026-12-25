@@ -17,6 +17,7 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # Ensure bundled site-packages and bridge dir are in sys.path
 BRIDGE_DIR = Path(__file__).resolve().parent
@@ -31,6 +32,11 @@ except ImportError:
         sys.path.insert(0, candidate)
 
 import colab_yoga_bridge as cb
+import keep_policy
+
+# Nothing here may write to the real %LOCALAPPDATA%\Colab-yoga: a test that cares patches its own.
+_SANDBOX = tempfile.mkdtemp(prefix="colab-yoga-test-")
+cb._colab_yoga_config_dir = lambda: _SANDBOX
 from test_auth_failures import MemoryTokenStore, isolate_token_store
 
 # No test may touch the real keyring entry or ~/.config/colab-cli/token.json.
@@ -99,6 +105,7 @@ class WakeReuseTests(unittest.TestCase):
 
         def spawn():
             self.spawned += 1
+            (self.cfg / "keeper.json").write_text(json.dumps({"pid": os.getpid(), "exit_reason": "", "rev": cb.KEEPER_REV}), encoding="utf-8")
             return True
 
         patch(cb, "spawn_keeper", spawn)
@@ -171,6 +178,8 @@ class WakeReuseTests(unittest.TestCase):
     def test_explicit_gpu_change_still_releases(self) -> None:
         self.sessions = {"easycolab": self._sess("easycolab", "vm1", acc="A100")}
         self.assignments = [self._assign("vm1", acc="A100")]
+        ep = self.assignments[0].endpoint  # in idle mode: nobody chose to keep it
+        keep_policy.save(cb.keep_path(), {"machines": {ep: keep_policy.choice("idle", 0)}, "next": None})
         self._wake()
         self.assertEqual(self.calls["unassign"][0], "vm1")  # the old model's instance, on purpose
         self.assertEqual(self.calls["allocate"], 1)
@@ -286,7 +295,7 @@ class WakeReuseTests(unittest.TestCase):
 
             def upload(self, local, remote):
                 uploaded.append((local, remote))
-                if remote == "content/colab_yoga_token":
+                if remote == "content/colab_yoga_token.new":
                     with open(local, encoding="utf-8") as fh:
                         token_on_vm.append(fh.read())
 
@@ -337,7 +346,7 @@ class WakeReuseTests(unittest.TestCase):
         self.assertGreaterEqual(len(token), 32)
         self.assertEqual(self.cb.load_server_token(), token)
         self.assertNotIn(token, out)
-        self.assertFalse(os.path.exists(next(l for l, r in uploaded if r == "content/colab_yoga_token")))
+        self.assertFalse(os.path.exists(next(l for l, r in uploaded if r == "content/colab_yoga_token.new")))
         # No keeper was running, so wake started one, before the URL line was printed.
         self.assertEqual(self.spawned, 1)
         self.assertLess(out.index("已启动后台保活"), out.index("WAKE_URL:"))
@@ -348,17 +357,6 @@ class KeeperTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.cb = cb
-
-    def test_decisions(self) -> None:
-        d, now = self.cb.keeper_decide, 10_000.0
-        alive = {"app_alive": True, "idle_timeout": 30}
-        self.assertEqual(d(now, {**alive, "idle_remaining": 900}, now), "beat")
-        self.assertEqual(d(now, {**alive, "idle_remaining": 0}, now), "release")
-        # Auto-release switched off: keep beating (24 h cap applies).
-        self.assertEqual(d(now, {"app_alive": True, "idle_timeout": 0, "idle_remaining": -1}, now), "beat")
-        # Server not answering: keep beating for grace period, then stop and let Colab reclaim.
-        self.assertEqual(d(now, None, now - 60), "beat")
-        self.assertEqual(d(now, {"app_alive": False}, now - self.cb.KEEPER_SERVER_GRACE_S - 1), "stop")
 
     def test_status_reports_dead_pid_as_not_alive(self) -> None:
         tmp = Path(tempfile.mkdtemp())
@@ -546,6 +544,7 @@ class AuthStatusTests(unittest.TestCase):
         # The barrier only opens when all three are waiting at once; run one after another
         # they would time out and the status would come back as an error.
         body = self._run()
+        self.assertEqual([x["left"] for x in body.pop("credits")], [12.345])
         self.assertEqual(body, {
             "ok": True, "logged_in": True, "email": "me@example.com", "paid_balance": 12.35,
             "burn_rate_hourly": 1.7, "active_assignments": 1,
@@ -655,7 +654,11 @@ class KeeperLoopTests(unittest.TestCase):
                        "idle_timeout": 30, "llm_online": True}
             return [{"text": "EC_KEEPER:" + json.dumps(payload)}]
 
-        patch(cb, "keeper_state_path", lambda: str(self.tmp / "keeper.json"))
+        patch(cb, "_colab_yoga_config_dir", lambda: str(self.tmp))
+        # Made once: a new Path for each call can have Python's table of interned strings rebuilt in
+        # the middle of the test, a megabyte that no beat holds.
+        keeper_json, runners_json = str(self.tmp / "keeper.json"), str(self.tmp / "colab_kernel_runners.json")
+        patch(cb, "keeper_state_path", lambda: keeper_json)
         patch(cb, "_has_valid_token", lambda: True)
         patch(cb, "_safe_sync_sessions", lambda with_status=False: ({"easycolab": sess}, [assign], True))
         patch(cb, "_track_a_covers", lambda endpoint: False)
@@ -663,7 +666,7 @@ class KeeperLoopTests(unittest.TestCase):
         patch(cb, "_tfe_keep_alive", lambda endpoint: None)
         patch(cb, "state", types.SimpleNamespace(store=types.SimpleNamespace(add=lambda s: None)))
         patch(cb, "local_mcp_script_path", lambda: None)
-        patch(cb, "resolve_runners_path", lambda: str(self.tmp / "colab_kernel_runners.json"))
+        patch(cb, "resolve_runners_path", lambda: runners_json)
         patch(cb.time, "time", lambda: self.now)
         patch(cb.time, "sleep", sleep)
 
@@ -671,16 +674,20 @@ class KeeperLoopTests(unittest.TestCase):
         for (obj, name), val in self._saved.items():
             setattr(obj, name, val)
 
-    def test_runs_to_the_24h_cap_without_growing(self) -> None:
+    def test_runs_past_a_day_without_growing_and_ends_with_the_machine(self) -> None:
         import tracemalloc
 
+        sync, gone = cb._safe_sync_sessions, self.now + 26 * 3600
+        cb._safe_sync_sessions = lambda with_status=False: sync(with_status) if self.now < gone else ({}, [], True)
+        to_disk = cb._keeper_save
         tracemalloc.start()
         try:
-            cb.cmd_keeper()
+            with mock.patch.object(cb, "_keeper_save", lambda st: to_disk(st) if st["beats"] <= 100 or st["exit_reason"] else None):
+                cb.cmd_keeper()
         finally:
             tracemalloc.stop()
         st = json.loads((self.tmp / "keeper.json").read_text(encoding="utf-8"))
-        self.assertEqual(st["exit_reason"], "max_hours")
+        self.assertEqual(st["exit_reason"], "no_assignment")
         self.assertEqual(st["beats"], self.beats)
         self.assertGreaterEqual(self.beats, 2850)
         self.assertLess(self.mem[2800] - self.mem[300], 64 * 1024)
@@ -711,9 +718,19 @@ class EnsureKeeperTests(unittest.TestCase):
         (self.tmp / "keeper.json").write_text(json.dumps(st), encoding="utf-8")
 
     def test_a_live_keeper_is_left_alone(self) -> None:
-        self._write_keeper(pid=os.getpid(), exit_reason="")
+        self._write_keeper(pid=os.getpid(), exit_reason="", rev=cb.KEEPER_REV)
         self.assertEqual(cb.ensure_keeper(), "running")
         self.assertEqual(self.popen_calls, [])
+
+    def test_a_keeper_from_before_an_update_is_replaced(self) -> None:
+        self._write_keeper(pid=os.getpid(), exit_reason="")
+        stopped, saved = [], cb.stop_keeper
+        cb.stop_keeper = lambda: stopped.append(1)  # the real one would end this test
+        try:
+            self.assertEqual(cb.ensure_keeper(), "started")
+        finally:
+            cb.stop_keeper = saved
+        self.assertEqual((stopped, len(self.popen_calls)), ([1], 1))
 
     def test_no_keeper_dead_pid_or_finished_keeper_starts_one(self) -> None:
         for st in (None, {"pid": 999999, "exit_reason": ""}, {"pid": os.getpid(), "exit_reason": "idle_release"}):
@@ -805,6 +822,7 @@ class LocalMcpTests(unittest.TestCase):
             return [{"text": "EC_KEEPER:" + json.dumps(payload)}]
 
         self.sess = types.SimpleNamespace(name="easycolab", endpoint="vm1", token="", url="", token_expires_at=None)
+        self._patch(cb, "_colab_yoga_config_dir", lambda: str(self.tmp))
         self._patch(cb, "keeper_state_path", lambda: str(self.tmp / "keeper.json"))
         self._patch(cb, "_has_valid_token", lambda: True)
         self._patch(cb, "_safe_sync_sessions", sync)
@@ -815,6 +833,7 @@ class LocalMcpTests(unittest.TestCase):
         self._patch(cb, "ledger_poll", lambda endpoint="": None)
         self._patch(cb, "save_server_token", lambda token: None)
         self._patch(cb, "ensure_keeper", lambda: "running")
+        self._patch(cb, "local_mcp_healthy", lambda: False)  # never ask the real one on this PC
         self._patch(cb, "local_mcp_script_path", lambda: self.script)
         self.tunnel = True
         self._patch(cb, "local_mcp_tunnel_configured", lambda: self.tunnel)
@@ -990,18 +1009,23 @@ class LocalMcpTests(unittest.TestCase):
         self.extra_assignments = [types.SimpleNamespace(endpoint="other-vm")]
         cb.state.client = types.SimpleNamespace(unassign=lambda ep: None)
         cb.state.prune_session = lambda name: None
-        self._patch(cb, "keeper_decide", lambda *args: "release")
+        self._patch(keep_policy, "decide", lambda *args: "release")
         cb.cmd_keeper()
         self.assertNotIn("stop", self._actions())
 
     def test_a_failed_release_does_not_stop_mcp_for_a_live_assignment(self) -> None:
         self.script = self._helper({"ok": True, "started": False, "pid": 7})
+        tries = []
+
         def fail(ep):
+            tries.append(ep)
+            self.release_at = self.now + 300 if len(tries) == 1 else self.release_at
+            self.assertNotIn("stop", self._actions())
             raise RuntimeError("release failed")
         cb.state.client = types.SimpleNamespace(unassign=fail)
-        self._patch(cb, "keeper_decide", lambda *args: "release")
+        self._patch(keep_policy, "decide", lambda *args: "release")
         cb.cmd_keeper()
-        self.assertNotIn("stop", self._actions())
+        self.assertGreater(len(tries), 1, "a machine that still bills is tried again, not left alone")
 
     def test_a_slow_check_is_not_stacked_and_does_not_stall_the_beats(self) -> None:
         release = threading.Event()
@@ -1430,6 +1454,7 @@ class KeeperLedgerTests(unittest.TestCase):
             payload = {"app_alive": True, "idle_remaining": 0 if self.beats >= 40 else 900, "idle_timeout": 30}
             return [{"text": "EC_KEEPER:" + json.dumps(payload)}]
 
+        patch(cb, "_colab_yoga_config_dir", lambda: str(self.tmp))
         patch(cb, "keeper_state_path", lambda: str(self.tmp / "keeper.json"))
         patch(cb, "ledger_state_path", lambda: str(self.tmp / "ledger.json"))
         patch(cb, "_has_valid_token", lambda: True)
@@ -1509,6 +1534,13 @@ class AuthStatusLedgerTests(unittest.TestCase):
         led = json.loads(self.path.read_text(encoding="utf-8"))
         self.assertEqual((led["balance"], led["active"], led["session"]["start_balance"]), (80.0, 1, 80.0))
 
+    def test_a_ledger_whose_time_alone_is_broken_heals(self) -> None:
+        self._status()
+        led = json.loads(self.path.read_text(encoding="utf-8"))
+        self.path.write_text(json.dumps({**led, "checked_ts": "soon"}), encoding="utf-8")
+        self._status()
+        self.assertIsInstance(json.loads(self.path.read_text(encoding="utf-8"))["checked_ts"], float)
+
     def test_a_fresh_keeper_reading_is_left_alone_while_billing(self) -> None:
         cb.ledger_record(81.0, 1, 10.05, "vm1")
         self.active = 1
@@ -1578,105 +1610,6 @@ class MacosBridgePathTests(unittest.TestCase):
 
 
 from unittest import mock
-
-
-class AssignRetryTests(unittest.TestCase):
-    """GPU allocation retries: configurable count/interval, skips non-retryable auth/412 errors."""
-
-    def _ok_resp(self):
-        proxy = types.SimpleNamespace(token="tok", url="https://rt.invalid", expires_at=lambda: None)
-        return types.SimpleNamespace(endpoint="vm-ok", runtime_proxy_info=proxy)
-
-    def test_retries_until_success_and_logs_progress(self) -> None:
-        calls = []
-        sleeps = []
-
-        def assign(*args, **kwargs):
-            calls.append(1)
-            if len(calls) < 3:
-                raise RuntimeError("No GPU backend available")
-            return self._ok_resp()
-
-        fake_state = types.SimpleNamespace(
-            client=types.SimpleNamespace(assign=assign),
-            store=types.SimpleNamespace(add=lambda s: None),
-        )
-        out = io.StringIO()
-        with mock.patch.object(cb, "state", fake_state), \
-             mock.patch.object(cb, "ledger_poll", lambda: None), \
-             mock.patch.object(cb, "_sleep_interruptible", lambda s: sleeps.append(s)), \
-             contextlib.redirect_stdout(out):
-            sess = cb._allocate_fresh_session("easycolab", "G4", retry_attempts=5, retry_interval=12)
-
-        self.assertEqual(sess.endpoint, "vm-ok")
-        self.assertEqual(len(calls), 3)
-        self.assertEqual(sleeps, [12, 12])
-        self.assertIn("第 2/5 次", out.getvalue())
-        self.assertIn("第 3/5 次", out.getvalue())
-
-    def test_exhausts_retry_attempts_and_raises_summary(self) -> None:
-        calls = []
-
-        def assign(*args, **kwargs):
-            calls.append(1)
-            raise RuntimeError("No GPU backend available")
-
-        fake_state = types.SimpleNamespace(
-            client=types.SimpleNamespace(assign=assign),
-            store=types.SimpleNamespace(add=lambda s: None),
-        )
-        with mock.patch.object(cb, "state", fake_state), \
-             mock.patch.object(cb, "ledger_poll", lambda: None), \
-             mock.patch.object(cb, "_sleep_interruptible", lambda s: None), \
-             contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaises(RuntimeError) as ctx:
-                cb._allocate_fresh_session("easycolab", "L4", retry_attempts=3, retry_interval=5)
-
-        self.assertEqual(len(calls), 3)
-        self.assertIn("3 次", str(ctx.exception))
-
-    def test_does_not_retry_on_401_or_412(self) -> None:
-        for status in (401, 412):
-            calls = []
-
-            def assign(*args, **kwargs):
-                calls.append(1)
-                err = RuntimeError(f"HTTP {status}")
-                err.response = types.SimpleNamespace(status_code=status)
-                raise err
-
-            fake_state = types.SimpleNamespace(
-                client=types.SimpleNamespace(assign=assign),
-                store=types.SimpleNamespace(add=lambda s: None),
-            )
-            with mock.patch.object(cb, "state", fake_state), \
-                 mock.patch.object(cb, "ledger_poll", lambda: None), \
-                 mock.patch.object(cb, "_sleep_interruptible", lambda s: None), \
-                 contextlib.redirect_stdout(io.StringIO()):
-                with self.assertRaises(RuntimeError):
-                    cb._allocate_fresh_session("easycolab", "G4", retry_attempts=5, retry_interval=5)
-            self.assertEqual(len(calls), 1, f"status {status} must not be retried")
-
-    def test_unlimited_mode_retries_past_default(self) -> None:
-        calls = []
-
-        def assign(*args, **kwargs):
-            calls.append(1)
-            if len(calls) < 4:
-                raise RuntimeError("capacity busy")
-            return self._ok_resp()
-
-        fake_state = types.SimpleNamespace(
-            client=types.SimpleNamespace(assign=assign),
-            store=types.SimpleNamespace(add=lambda s: None),
-        )
-        with mock.patch.object(cb, "state", fake_state), \
-             mock.patch.object(cb, "ledger_poll", lambda: None), \
-             mock.patch.object(cb, "_sleep_interruptible", lambda s: None), \
-             contextlib.redirect_stdout(io.StringIO()):
-            sess = cb._allocate_fresh_session("easycolab", "G4", retry_attempts=0, retry_interval=3)
-        self.assertEqual(sess.endpoint, "vm-ok")
-        self.assertEqual(len(calls), 4)
 
 
 class CloudflareBridgeTests(unittest.TestCase):

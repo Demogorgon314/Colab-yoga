@@ -1,124 +1,175 @@
 package main
 
 import (
-	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
+	"io"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 )
 
 // Account is what colab_bridge auth_status reports (official Colab ledger).
 type Account struct {
-	Known    bool
-	LoggedIn bool
-	Email    string
-	Balance  float64
-	Burn     float64
-	Active   int
-	Endpoint string
-	Accel    string
+	Known          bool
+	LoggedIn       bool
+	Email          string
+	Balance        float64
+	Burn           float64
+	Active         int
+	Endpoint       string
+	OtherEndpoints []string // the keeper may be on any of the account's machines
+	Accel          string
+	Credits        []CreditLot // soonest to expire first
 }
 
 const histLen = 48
 
 // App holds the console's state. The view reads it on the main thread; background
-// work changes it only through apply. The window comes and goes (closing it destroys it
-// to give its memory back; the tray brings it back) while App and its loop keep running.
+// work reads it through onMain and writes it through apply or applyIf.
+// Closing the window destroys it to give its memory back. The tray brings it
+// back while App and its loop keep running.
+//
+// The view runs once per window and what it made follows signals. The state here is plain
+// Go values with one signal, rev, that says some of it changed: bindings read it through
+// follow, and only those whose value differs redraw. What a widget writes itself (the text
+// of a field, whether a question is open) is a signal of its own.
 type App struct {
-	live   bool         // running under mygo (false in tests)
-	win    *mygo.Window // nil while only the tray icon shows
-	tray   *mygo.Tray
-	paths  Paths
-	set    *Settings
-	server *Server
-	bridge *Bridge
+	rev      *ui.Signal[int]
+	clocks   map[int]func() bool
+	clockID  int
+	live     bool         // running under mygo (false in tests)
+	win      *mygo.Window // nil while only the tray icon shows
+	tray     *mygo.Tray
+	menu     trayMenu
+	trayHeld bool // the tray icon carries the mark of a machine held
+	paths    Paths
+	set      *Settings
+	server   *Server
+	bridge   *Bridge
 
 	// persisted (settings.json + 0600 cloudflare_tunnel.json)
-	serverURL, tsURL, mcpURL, mcpRoot string
-	accessMode                        string // "tailscale" | "cloudflare"
-	cfURL                             string
-	cfDisableTailscale                bool
-	cfTokenSet                        bool
-	cfAPIKeySet                       bool
-	cfTokenDraft                      string // write-only input; cleared right after save, never logged
-	cfAPIKeyDraft                     string // write-only input; cleared right after save, never logged
-	cfSaving                          bool
-	catalog                           []Model // from colab_kernel_runners.json
-	catalogSig                        runnersSig
-	gpu                               string
-	idleMin                           int
-	themeName                         string // "dark" | "light"
-	ctxK                              int
-	hfToken                           string
+	serverURL              string
+	tsURL, mcpURL, mcpRoot *ui.Signal[string] // edited in place on the connection page
+	accessMode             string             // "tailscale" | "cloudflare"
+	cfURL                  *ui.Signal[string]
+	cfDisableTailscale     bool
+	cfTokenSet             bool
+	cfAPIKeySet            bool
+	cfTokenDraft           *ui.Signal[string] // write-only input; cleared right after save, never logged
+	cfAPIKeyDraft          *ui.Signal[string] // write-only input; cleared right after save, never logged
+	cfSaving               bool
+	catalog                []Model            // from colab_kernel_runners.json
+	catalogSig             runnersSig
+	catalogSHA             string    // names that file's content
+	listChanged            bool      // the file changed while this console ran
+	sentSHA                string    // the list this console last sent to the instance
+	pushedAt               time.Time // when that was last tried
+	add                    *addModel
+	gpu                    string
+	idleMin                int
+	themeName              string // "dark" | "light"
+	ctxK                   int
+	hfToken                string
+	folded                 map[string]bool // modelGroup keys folded in the left rail
+	hidden                 map[string]bool // modelGroup keys hidden from the left rail
+	hiddenModels           map[string]bool // individual model IDs hidden from the left rail
+	pinnedGroups           map[string]bool // modelGroup keys pinned to the top of the rail
+	pinnedModels           map[string]bool // individual model IDs pinned to the top of their group
+	groupOrder             []string        // custom display order of modelGroup keys
+	modelOrder             []string        // custom display order of model IDs within their group
 
 	// live
 	page              string // "dashboard" | "connection"
-	navWidth          float32
+	hiddenOpen        bool   // the rail's hidden-series disclosure is expanded
+	rail              *railLists
+	flyingGroup       string // group key elevated while gliding over sibling cards
+	flyingModel       string // model ID elevated while gliding over sibling rows
+	flyPhase          int    // 0 rest, 1 elevated+top, 2 landing+top (keeps ZIndex until settled)
+	flyGen            uint64 // guards delayed touchdown against rapid successive clicks
+	navWidth          *ui.Signal[float32]
 	connected         bool
 	failures          int
+	firstFailure      time.Time
 	status            *Status
+	statusJob         *statusRequest
 	statusAt          time.Time // when status arrived: the countdown and uptime run on from it
 	acct              Account
 	acctAt            time.Time
+	account           accountPoll
 	ledger            Ledger
+	history           usageHistory
+	historyFile       historyReader
 	access            Access
 	accessEpoch       uint64
 	keeper            Keeper
-	hist              [3][]float64
-	tpsHist           []float64
-	histAt            time.Time // when the last samples came, for the charts to slide them in
+	keep              keepBook   // how long each machine is kept
+	keepBusy          bool       // a choice is being written down
+	keepWant          *keepOrder // the one to write next
+	reminder          reminder   // the keeper's latest word on the machine held, until answered
+	remindSeen        int        // the last reminder passed on
+	serverHere        string     // the version of the server this console deploys
+	untilText         *ui.Signal[string]
+	capText           *ui.Signal[string]
+	arrivals          arrivalForm // when compute units arrived, as being typed
+	askQuit           *ui.Signal[bool]
+	leaveAfterRelease bool // chosen on the way out
+	left              bool // the console was told to quit (tests read it)
 	logs              []string
 	serverLog         []string
 	logsOpen          bool
 	logsAlert         bool
 	waking            bool
+	wakeGPU           string
 	mcpStarting       bool      // a manual start of the local MCP is in flight
 	mcpStartErr       string    // why the last manual start failed; cleared by the next start or a success
 	wakeAt            time.Time // when the wake in flight began
-	wakeCancel        context.CancelFunc
-	wakeCanceled      bool
-	wakeRetryAttempts int       // GPU assign retries (0 = unlimited, 1 = no retry)
-	wakeRetryInterval int       // seconds between GPU assign retries
+	grab              *grabRun  // the wake in flight still asks for a machine; nil once it has one
+	grabs             int       // machines grabbed so far, for the view to mark each
 	redeploying       bool      // the wake in flight reuses a runtime that was already assigned
 	wakeStage         int       // index into wakeStages
 	wakeLine          string    // the bridge's latest line, as the card shows it
 	wakeErr           string    // why the last wake failed: shown until the next wake, a connection, or dismissed
 	switchAt          time.Time // when this console asked for the model being loaded
 	lastModel         string    // the model loaded last time: what the load button offers first
-	pickOpen          bool      // the load button's library is open
-	pickID            string    // the model chosen in it
+	wakeLoadLast      bool
+	stateWarned       bool
+	pickOpen          *ui.Signal[bool] // the load button's library is open
+	pickID            string           // the model chosen in it
 	discovering       bool
 	switching         string // model id being loaded
+	asking            bool   // the instance has not taken that load yet: a poll says nothing about it
 	releasing         bool
 	userClearedURL    bool
 	idleWarned        bool
 	lastDiscover      time.Time
 	lastKeeperSpawn   time.Time
-	urlDraft          string
-	askRelease        bool
-	askSwitch         bool
-	askUnload         bool
+	urlDraft          *ui.Signal[string]
+	askRelease        *ui.Signal[bool]
+	askSwitch         *ui.Signal[bool]
+	askUnload         *ui.Signal[bool]
 	switchTarget      string
-	binding           bool   // waiting for the Google authorization code
-	skipSignIn        bool   // the sign-in page was passed by for now: the console shows with no account bound
-	authCode          string // pasted code; cleared right after use, never logged
-	tokenStale        bool   // a control call was refused; the next discover refreshes the token
+	binding           bool               // waiting for the Google authorization code
+	skipSignIn        bool               // the sign-in page was passed by for now: the console shows with no account bound
+	authCode          *ui.Signal[string] // pasted code; cleared right after use, never logged
+	tokenStale        bool               // a control call was refused; the next discover refreshes the token
 	authBusy          bool
-	askLogout         bool
-	toast             string
+	askLogout         *ui.Signal[bool]
+	toast             string   // waits here for a window to show it
+	toasts            int      // counts them, so that the view hears of each
 	toastUndo         func()   // with it, the toast carries an Undo button
 	clip              string   // last text copied (tests read it)
 	opened            []string // URLs and folders handed to the shell (tests read it)
-	toastAt           time.Time
 	inflight          sync.Map
-	tick              int
 	now               func() time.Time
-	disableBackground bool // tests
+	disableBackground bool        // tests
+	serial            sync.Locker // tests with background work: held by each apply, as the main thread is
 
 	version   string    // this build's version ("" under go run and in tests that set none)
 	updateTag string    // a release newer than this build, "" when there is none
@@ -128,16 +179,22 @@ type App struct {
 
 func newApp(p Paths) *App {
 	a := &App{paths: p, set: &Settings{path: p.Settings}, server: newServer(p.Token), bridge: &Bridge{p: p},
-		page: "dashboard", navWidth: 280, now: time.Now}
+		page: "dashboard", now: time.Now, rev: ui.NewSignal(0), clocks: make(map[int]func() bool), navWidth: ui.NewSignal(float32(280)),
+		tsURL: ui.NewSignal(""), mcpURL: ui.NewSignal(""), mcpRoot: ui.NewSignal(""),
+		cfURL: ui.NewSignal(""), cfTokenDraft: ui.NewSignal(""), cfAPIKeyDraft: ui.NewSignal(""),
+		urlDraft: ui.NewSignal(""), authCode: ui.NewSignal(""), pickOpen: ui.NewSignal(false),
+		askRelease: ui.NewSignal(false), askSwitch: ui.NewSignal(false),
+		askUnload: ui.NewSignal(false), askLogout: ui.NewSignal(false), add: newAddModel(),
+		untilText: ui.NewSignal(""), capText: ui.NewSignal(defaultCap), askQuit: ui.NewSignal(false)}
 	m := a.set.Load()
 	a.serverURL = str(m, "colabServerURL", "")
-	a.tsURL = str(m, "accessTailscaleURL", "")
+	a.tsURL.Set(str(m, "accessTailscaleURL", ""))
 	a.accessMode = str(m, "accessMode", "tailscale")
 	if a.accessMode != "cloudflare" {
 		a.accessMode = "tailscale"
 	}
 	cfCfg := readCloudflareConfig(p.Cloudflare)
-	a.cfURL = str(m, "accessCloudflareURL", cfCfg.PublicURL)
+	a.cfURL.Set(str(m, "accessCloudflareURL", cfCfg.PublicURL))
 	a.cfDisableTailscale = cfCfg.DisableTailscale
 	a.cfTokenSet = cfCfg.Token != ""
 	a.cfAPIKeySet = cfCfg.APIKey != ""
@@ -145,28 +202,38 @@ func newApp(p Paths) *App {
 		a.accessMode = "cloudflare"
 	}
 	a.reloadCatalog() // also fills an empty access address from the runners
-	a.mcpURL = str(m, "accessMcpURL", "http://127.0.0.1:3426")
-	a.mcpRoot = str(m, "accessMcpRoot", "")
-	if a.mcpRoot == "" {
-		a.mcpRoot = defaultMcpRoot(homeDir())
+	a.mcpURL.Set(str(m, "accessMcpURL", "http://127.0.0.1:3426"))
+	root := str(m, "accessMcpRoot", "")
+	if root == "" {
+		root = defaultMcpRoot(homeDir())
 	}
+	a.mcpRoot.Set(root)
 	a.gpu = str(m, "wakeGPUChoiceV2", "G4")
-	a.wakeRetryAttempts = int(num(m, "wakeRetryAttempts", 10))
-	if a.wakeRetryAttempts < 0 {
-		a.wakeRetryAttempts = 10
-	}
-	a.wakeRetryInterval = int(num(m, "wakeRetryInterval", 15))
-	if a.wakeRetryInterval < 3 {
-		a.wakeRetryInterval = 15
-	}
 	a.idleMin = int(num(m, "idleTimeoutMinutes", 30))
+	if !slices.Contains(idleChoices, a.idleMin) {
+		a.idleMin = 30 // 0 was "off", which now belongs to one machine
+	}
+	a.keep = readKeep(p.Keep)
+	a.remindSeen = int(num(m, "reminderSeen", 0))
+	a.serverHere = serverVersionHere(p)
 	a.themeName = str(m, "consoleTheme", "dark")
 	a.ctxK = int(num(m, "contextLengthK", 256))
 	a.hfToken = str(m, "hfToken", "")
 	a.lastModel = str(m, "selectedModelID", "")
-	a.urlDraft = a.serverURL
+	a.wakeLoadLast, _ = m["wakeLoadLast"].(bool)
+	a.folded = readGroupSet(m, "collapsedGroups")
+	a.hidden = readGroupSet(m, "hiddenGroups")
+	a.hiddenModels = readStringSet(m, "hiddenModels")
+	a.pinnedGroups = readGroupSet(m, "pinnedGroups")
+	a.pinnedModels = readStringSet(m, "pinnedModels")
+	a.groupOrder = readGroupOrder(m, "groupOrder")
+	a.modelOrder = readStringList(m, "modelOrder")
+	a.urlDraft.Set(a.serverURL)
 	a.keeper = readKeeper(p.Keeper)
 	a.ledger = readLedger(p.Ledger)
+	a.acceptHistory(a.historyFile.check(p.History))
+	a.loadHotswap()
+	a.dropForeignLedger()
 	return a
 }
 
@@ -176,19 +243,62 @@ func (a *App) setVersion(v string) {
 	a.loadUpdate(a.set.Load())
 }
 
-// apply runs fn on the main thread and redraws the window if one shows (directly in
-// tests, which have no main loop).
-func (a *App) apply(fn func()) {
-	if !a.live {
-		fn()
+// onMain is synchronous. Reading the state doesn't invalidate any bindings.
+func (a *App) onMain(fn func()) {
+	if a.live {
+		mygo.RunOnMain(fn)
 		return
 	}
-	mygo.RunOnMain(func() {
-		fn()
-		if a.win != nil {
-			a.win.Invalidate()
+	if a.serial != nil {
+		a.serial.Lock()
+		defer a.serial.Unlock()
+	}
+	fn()
+}
+
+// apply is for changes that always affect the view. Background checks use
+// applyIf and report whether anything the window shows actually changed.
+func (a *App) apply(fn func()) {
+	a.applyIf(func() bool { fn(); return true })
+}
+
+func (a *App) applyIf(fn func() bool) {
+	a.onMain(func() {
+		if fn() {
+			a.redraw()
 		}
 	})
+}
+
+// redraw has the window follow the state, on the main thread. Only the tray icon showing,
+// there is nothing to redraw.
+func (a *App) redraw() {
+	if a.win != nil {
+		a.win.Update(a.changed)
+	}
+}
+
+// changed tells what the view made that the state changed.
+func (a *App) changed() {
+	a.rail = nil
+	a.rev.Update(func(n int) int { return n + 1 })
+}
+
+// follow makes fn, which derives a value from the state, one that a binding runs again as
+// the state changes.
+func (a *App) follow[T any](fn func() T) func() T {
+	return func() T {
+		a.rev.Get()
+		return fn()
+	}
+}
+
+// on makes fn, which changes the state, an event handler of the view.
+func (a *App) on(fn func()) func() {
+	return func() {
+		fn()
+		a.changed()
+	}
 }
 
 // once runs fn in the background unless a run with the same name is still going.
@@ -214,166 +324,200 @@ func (a *App) logf(format string, args ...any) {
 }
 
 func (a *App) flash(msg string) {
-	a.toast, a.toastAt = msg, a.now()
+	a.say(msg, nil)
 	a.logf("%s", msg)
+}
+
+// say shows msg as a toast, with an Undo button when undo is given. With the window closed
+// it waits for the next one.
+func (a *App) say(msg string, undo func()) {
+	a.toast, a.toastUndo = msg, undo
+	a.toasts++
 }
 
 // ─── Background loop ──────────────────────────────────────────────────────────
 
+const statusInterval = 2500 * time.Millisecond
+
 func (a *App) run() {
-	a.once("acct", a.refreshAccount)
-	a.once("access", a.refreshAccess)
+	a.onMain(func() {
+		a.requestStatus()
+		a.once("keeper", a.ensureKeeper)
+		a.account.usingLedger = a.keeperBilling(a.now())
+		a.requestAccount()
+		a.once("access", a.accessJob())
+	})
 	go a.secondHand()
-	t := time.NewTicker(2500 * time.Millisecond)
-	for range t.C {
-		a.apply(func() { a.tick++ })
-		a.step()
-		due := make(chan bool, 1)
-		a.apply(func() { due <- a.updateDue() })
-		if <-due {
-			a.once("update", a.checkUpdate)
-		}
+	t := time.NewTicker(statusInterval)
+	for tick := 1; ; tick++ {
+		<-t.C
+		ledger := readLedger(a.paths.Ledger)
+		history := a.historyFile.check(a.paths.History)
+		a.applyIf(func() bool {
+			changed := a.acceptHistory(history)
+			return a.step(tick, ledger) || changed
+		})
 	}
 }
 
-// step runs every 2.5 s. With the window closed (tray only) it polls the server every
-// 30 s, which still feeds the idle-release warning, and stops the access probes.
-func (a *App) step() {
-	var url string
-	var tick int
-	var connected, hidden bool
-	var active int
-	var loggedIn bool
-	var ledgerAt time.Time
-	done := make(chan struct{})
-	a.apply(func() {
-		url, tick, connected, active, loggedIn = a.serverURL, a.tick, a.connected, a.acct.Active, a.acct.LoggedIn
-		ledgerAt = a.ledger.CheckedAt
-		hidden = a.live && a.win == nil
-		close(done)
-	})
-	<-done
-	if led := readLedger(a.paths.Ledger); !led.CheckedAt.Equal(ledgerAt) {
-		a.apply(func() {
-			a.ledger = led
-			a.updateTray()
-		})
+// One visit to the main thread per tick. File reads and the jobs started
+// by once run outside it. Only a new bill or starting recovery changes the UI.
+func (a *App) step(tick int, ledger Ledger) bool {
+	hidden, active := a.live && a.win == nil, a.acct.Active
+	changed := a.acceptLedger(ledger)
+	a.updateTray()
+	due := schedule(tick, hidden, a.connected, a.acct.Active)
+	if due.status && !a.loadingModel() {
+		a.requestStatus()
 	}
-	due := schedule(tick, hidden, connected, active)
-	if url != "" && due.status {
-		a.once("status", func() { a.pollStatus(url) })
-	}
-	if due.account {
-		a.once("acct", a.refreshAccount)
+	if a.accountDue(hidden, active) {
+		a.requestAccount()
 	}
 	if due.access {
-		a.once("access", a.refreshAccess)
+		a.once("access", a.accessJob())
 	}
 	if tick%12 == 0 {
 		a.once("keeper", a.ensureKeeper)
 	}
-	if loggedIn && active > 0 {
-		a.apply(func() {
-			lost := a.serverURL == "" || (!a.connected && a.failures >= 4)
-			if lost && !a.userClearedURL && !a.waking && time.Since(a.lastDiscover) > 2*time.Minute {
-				a.discover(false)
-			}
-		})
+	if a.updateDue() {
+		a.once("update", a.checkUpdate)
 	}
+	lost := a.serverURL == "" || (!a.connected && a.statusFailedFor(4))
+	if lost && a.acct.LoggedIn && a.acct.Active > 0 && !a.userClearedURL && !a.waking && !a.discovering &&
+		time.Since(a.lastDiscover) > 2*time.Minute {
+		a.discover(false)
+		return true
+	}
+	return changed
 }
 
-// secondHand redraws a shown window once a second while it has a clock to run: connected,
-// the idle countdown and the uptime between polls (applyStatus re-anchors them on every
-// poll); waking, the time the wake has taken. Nothing is drawn while only the tray icon shows.
+// timed follows a value that also depends on the clock. Compare what the
+// binding actually showed, including rounding, and stop checking when its
+// page or panel goes away. The read must be pure and usable outside a binding.
+func (a *App) timed[T comparable](read func() T) func() T {
+	a.clockID++
+	id := a.clockID
+	var shown T
+	a.clocks[id] = func() bool { return ui.Untrack(read) != shown }
+	ui.OnCleanup(func() { delete(a.clocks, id) })
+	return a.follow(func() T {
+		shown = read()
+		return shown
+	})
+}
+
+func (a *App) clockChanged() bool {
+	for _, changed := range a.clocks {
+		if changed() {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) secondHand() {
 	t := time.NewTicker(time.Second)
 	for range t.C {
-		mygo.RunOnMain(func() {
-			if a.win != nil && (a.connected && a.status != nil || a.waking) {
-				a.win.Invalidate()
-			}
-		})
+		a.applyIf(a.second)
 	}
 }
 
-type due struct{ status, account, access bool }
+func (a *App) second() bool {
+	if a.loadingModel() {
+		a.requestStatus()
+	}
+	return a.clockChanged()
+}
 
-// schedule says what the 2.5 s tick polls. Shown: status every tick, account every 40
-// s while connected, access probes every 10 s while a runtime exists. Tray only: status
-// every 30 s (enough for the 5-minute idle warning), account every 80 s, no probes.
+type due struct{ status, access bool }
+
+// The one-second clock takes over status during loads. Otherwise the
+// 2.5 s tick handles it, every 30 s in the tray with no access probes.
 func schedule(tick int, hidden, connected bool, active int) due {
 	if hidden {
-		return due{status: tick%12 == 0, account: tick%32 == 0}
-	}
-	acctEvery := 32
-	if connected {
-		acctEvery = 16
+		return due{status: tick%12 == 0}
 	}
 	return due{
-		status:  true,
-		account: tick%acctEvery == 0,
-		access:  tick%4 == 0 && (connected || active > 0) || tick%24 == 0,
+		status: true,
+		access: tick%4 == 0 && (connected || active > 0) || tick%24 == 0,
 	}
 }
 
-func (a *App) pollStatus(url string) {
+// Faster loading polls must not shorten the grace period, nor should a
+// single slow request in the tray be enough to declare the server lost.
+func (a *App) statusFailedFor(polls int) bool {
+	return a.failures >= polls && a.now().Sub(a.firstFailure) >= time.Duration(polls)*statusInterval
+}
+
+func (a *App) pollStatus(url string, job *statusRequest) {
 	st, err := a.server.Status(url, "")
-	a.apply(func() {
-		if url != a.serverURL {
-			return
+	a.applyIf(func() bool {
+		if job != a.statusJob || url != a.serverURL {
+			return false
 		}
 		if err != nil {
+			discovering := a.discovering
 			if errors.Is(err, errUnauthorized) && !a.tokenStale {
 				a.noteAuth(err)
 			}
+			if a.failures == 0 {
+				a.firstFailure = a.now()
+			}
 			a.failures++
-			if a.failures >= 5 && a.connected {
+			if a.connected && a.statusFailedFor(5) {
 				a.connected = false
 				a.logf("云端服务连不上了（%s），等待自动找回…", shortErr(err))
+				return true
 			}
-			return
+			return discovering != a.discovering || !a.connected && a.page == "connection"
 		}
+		prev, switching, wakeErr := a.status, a.switching, a.wakeErr
+		alert, warned := a.logsAlert, a.idleWarned
 		was := a.connected
 		a.applyStatus(st)
 		if !was {
 			a.logf("已连接云端 %s", st.GPUName)
+			return true
 		}
+		// Even identical reports re-anchor the clocks.
+		return switching != a.switching || wakeErr != a.wakeErr || alert != a.logsAlert || !warned && a.idleWarned ||
+			a.reportNeedsFrame(prev)
 	})
 }
 
+func (a *App) reportNeedsFrame(prev *Status) bool {
+	if prev == nil {
+		return true
+	}
+	// Poll and second hand have different phases. Re-anchor immediately,
+	// but let the mounted clocks show a correction on their next tick.
+	old, st := *prev, a.status
+	old.Uptime, old.IdleRemaining, old.SessionCU = st.Uptime, st.IdleRemaining, st.SessionCU
+	if old.LLM != nil && st.LLM != nil && ago(old.LLM.LastActiveAge) == ago(st.LLM.LastActiveAge) {
+		l := *old.LLM
+		l.LastActiveAge = st.LLM.LastActiveAge
+		old.LLM = &l
+	}
+	return !reflect.DeepEqual(&old, st)
+}
+
 func (a *App) applyStatus(st *Status) {
+	if st.LLM != nil && st.LLM.unknownState && !a.stateWarned {
+		a.stateWarned = true
+		a.logf("无法识别 llm_server.state，按 online 判断模型状态")
+	}
 	a.status, a.connected, a.failures = st, true, 0
 	a.tokenStale = false
 	a.statusAt = a.now()
 	a.wakeErr = ""
-	push := func(i int, used, total float64) {
-		if total <= 0 {
-			return
-		}
-		a.histAt = a.now()
-		a.hist[i] = append(a.hist[i], used/total)
-		if len(a.hist[i]) > histLen {
-			a.hist[i] = a.hist[i][len(a.hist[i])-histLen:]
-		}
-	}
-	push(0, st.VRAMUsed, st.VRAMTotal)
-	push(1, st.RAMUsed, st.RAMTotal)
-	push(2, st.DiskUsed, st.DiskTotal)
-	var tps float64
-	if st.LLM != nil && st.LLM.Online && st.LLM.DecodeTPS > 0 {
-		tps = st.LLM.DecodeTPS
-	}
-	a.tpsHist = append(a.tpsHist, tps)
-	if len(a.tpsHist) > histLen {
-		a.tpsHist = a.tpsHist[len(a.tpsHist)-histLen:]
-	}
+	a.syncList()
 	if len(st.Console) > 0 {
 		a.serverLog = st.Console
 	}
 	if st.TaskMessage != "" && strings.ContainsAny(st.TaskMessage, "失败异常") {
 		a.logsAlert = !a.logsOpen
 	}
-	if a.switching != "" && !st.IsLoading && !st.IsDownloading {
+	if a.switching != "" && !a.asking && !st.loading() {
 		id := a.switching
 		a.switching = ""
 		if st.LLM != nil && st.LLM.Online && st.LLM.ModelID == id {
@@ -383,6 +527,7 @@ func (a *App) applyStatus(st *Status) {
 		}
 	}
 	a.warnIdle()
+	a.updateTray()
 }
 
 func (a *App) warnIdle() {
@@ -414,53 +559,22 @@ func (a *App) notify(title, body string) {
 	}()
 }
 
-func (a *App) refreshAccount() {
-	m, err := a.bridge.RunJSON(75*time.Second, "auth_status")
-	a.apply(func() {
-		if err != nil {
-			a.logf("查询 Colab 账号失败：%s", shortErr(err))
-			return
-		}
-		a.applyAccountResult(m)
-	})
-}
-
-func (a *App) applyAccountResult(m map[string]any) {
-	acct, perr := parseAccount(m)
-	if perr != "" {
-		if reauth, _ := m["reauth_required"].(bool); reauth {
-			a.acct.Known, a.acct.LoggedIn = true, false
-			a.updateTray()
-		}
-		a.logf("查询 Colab 账号失败：%s", perr)
-		return
+// name is this build by its version and the interface it has, as the tray shows it.
+func (a *App) name() string {
+	if a.version == "" {
+		return "Colab-yoga · MyGo"
 	}
-	a.acct, a.acctAt = acct, a.now()
-	a.updateTray()
-}
-
-// updateTray keeps the tray tooltip on the two numbers that matter.
-func (a *App) updateTray() {
-	if a.tray == nil {
-		return
-	}
-	tip := "Colab-yoga"
-	switch {
-	case !a.acct.Known:
-	case !a.acct.LoggedIn:
-		tip += " · 未绑定 Google 账号"
-	case a.acct.Active > 0:
-		rate, _, _ := a.burnRate(a.now())
-		tip += fmt.Sprintf(" · 计费中 %.2f CU/h · 余额 %s CU", rate, thousands(a.balance()))
-	default:
-		tip += fmt.Sprintf(" · 不在计费 · 余额 %s CU", thousands(a.balance()))
-	}
-	a.tray.SetToolTip(tip)
+	return "Colab-yoga " + a.version + " · MyGo"
 }
 
 // ─── Google account (bridge auth_url / auth_code / auth_logout) ───────────────
 
 func (a *App) startBinding() {
+	if a.grab != nil { // a machine it gets would bill the account being left, out of sight
+		a.grab.then = a.startBinding
+		a.stopGrab()
+		return
+	}
 	if a.authBusy {
 		return
 	}
@@ -478,7 +592,8 @@ func (a *App) startBinding() {
 				a.flash("生成授权链接失败：" + msg)
 				return
 			}
-			a.binding, a.authCode = true, ""
+			a.binding = true
+			a.authCode.Set("")
 			a.openURL(u)
 			a.flash("已在浏览器打开 Google 授权页，授权后把页面上的授权码粘贴回来")
 		})
@@ -486,8 +601,8 @@ func (a *App) startBinding() {
 }
 
 func (a *App) submitAuthCode() {
-	code := strings.TrimSpace(a.authCode)
-	a.authCode = ""
+	code := strings.TrimSpace(a.authCode.Peek())
+	a.authCode.Set("")
 	if code == "" || a.authBusy {
 		return
 	}
@@ -506,13 +621,21 @@ func (a *App) submitAuthCode() {
 				return
 			}
 			a.binding, a.skipSignIn = false, false
+			a.forgetBalance()
+			a.acct, a.acctAt = Account{}, time.Time{}
+			a.updateTray()
+			a.requestAccount()
 			a.flash("已绑定 Google 账号")
 		})
-		a.refreshAccount()
 	})
 }
 
 func (a *App) logout() {
+	if a.grab != nil { // it holds the account it asks with
+		a.grab.then = a.logout
+		a.stopGrab()
+		return
+	}
 	a.once("auth_logout", func() {
 		m, err := a.bridge.RunJSON(60*time.Second, "auth_logout")
 		a.apply(func() {
@@ -525,9 +648,12 @@ func (a *App) logout() {
 				a.flash("退出账号失败：" + msg)
 				return
 			}
+			a.forgetBalance()
+			a.acct, a.acctAt = Account{Known: true}, time.Time{}
+			a.updateTray()
+			a.requestAccount()
 			a.flash("已退出 Google 账号")
 		})
-		a.refreshAccount()
 	})
 }
 
@@ -544,36 +670,54 @@ func parseAccount(m map[string]any) (Account, string) {
 	acct.Balance = num(m, "paid_balance", 0)
 	acct.Burn = num(m, "burn_rate_hourly", 0)
 	acct.Active = int(num(m, "active_assignments", 0))
-	if ss, ok := m["sessions"].([]any); ok && len(ss) > 0 {
-		if s0, ok := ss[0].(map[string]any); ok {
-			acct.Endpoint, _ = s0["endpoint"].(string)
-			acct.Accel, _ = s0["accelerator"].(string)
+	acct.Credits = readCredits(m)
+	ss, _ := m["sessions"].([]any)
+	for i, s := range ss {
+		session, _ := s.(map[string]any)
+		endpoint, _ := session["endpoint"].(string)
+		if i == 0 {
+			acct.Endpoint = endpoint
+			acct.Accel, _ = session["accelerator"].(string)
+		} else if endpoint != "" {
+			acct.OtherEndpoints = append(acct.OtherEndpoints, endpoint)
 		}
 	}
 	return acct, ""
 }
 
-func (a *App) refreshAccess() {
-	var accessURL, mcp, apiKey string
-	var epoch uint64
-	done := make(chan struct{})
-	a.apply(func() {
-		accessURL, mcp, epoch = a.activeAccessURL(), a.mcpURL, a.accessEpoch
-		apiKey = a.activeProbeAPIKey()
-		close(done)
-	})
-	<-done
-	acc := probeAccess(accessURL, mcp, apiKey)
-	a.apply(func() { a.applyAccess(epoch, acc) })
+// Capture the addresses and release epoch with the rest of the tick.
+func (a *App) accessJob() func() {
+	accessURL, mcp, epoch, apiKey := a.activeAccessURL(), a.mcpURL.Peek(), a.accessEpoch, a.activeProbeAPIKey()
+	return func() {
+		acc := probeAccess(accessURL, mcp, apiKey)
+		a.applyIf(func() bool { return a.applyAccess(epoch, acc) })
+	}
 }
 
-func (a *App) applyAccess(epoch uint64, acc Access) {
+// A manual MCP start or release needs its own fresh probe, even if a
+// scheduled one is still running. RunOnMain drops calls after quit.
+func (a *App) refreshAccess() {
+	var probe func()
+	a.onMain(func() { probe = a.accessJob() })
+	if probe != nil {
+		probe()
+	}
+}
+
+func (a *App) applyAccess(epoch uint64, acc Access) bool {
 	// A probe begun before release describes an instance that no longer exists.
 	if epoch != a.accessEpoch {
-		return
+		return false
 	}
+	old, sig := a.access, a.catalogSig
 	a.access = acc
 	a.reloadCatalog() // a runners file exported while the console runs shows up here
+	a.syncList()
+	// Only the first probe changes "checking" to a result.
+	if !old.At.IsZero() && !acc.At.IsZero() {
+		old.At = acc.At
+	}
+	return sig != a.catalogSig || !reflect.DeepEqual(old, acc)
 }
 
 // startMCP starts the local MCP by hand, from its card. The bridge's mcp_start runs in the
@@ -607,23 +751,38 @@ func (a *App) finishMCPStart(res mcpStart) {
 }
 
 func (a *App) ensureKeeper() {
-	k := readKeeper(a.paths.Keeper)
-	var spawn bool
-	done := make(chan struct{})
-	a.apply(func() {
+	k, keep, reminders := readKeeper(a.paths.Keeper), readKeep(a.paths.Keep), readReminders(a.paths.Reminders)
+	var spawn, old bool
+	a.applyIf(func() bool {
+		alive, machine, kept, seen := a.keeper.Alive, a.machine(), a.kept(), a.remindSeen
 		a.keeper = k
-		spawn = !k.Alive && a.acct.LoggedIn && a.acct.Active > 0 && a.connected &&
+		dropped := a.dropForeignLedger()
+		if alive && !k.Alive {
+			a.account.usingLedger = false
+			a.requestAccount()
+		}
+		if !a.keepBusy {
+			a.keep = keep
+		}
+		a.passOn(reminders)
+		a.updateTray()
+		old = k.Alive && k.Rev < keeperRev
+		spawn = (!k.Alive || old) && a.acct.LoggedIn && a.acct.Active > 0 && a.connected &&
 			time.Since(a.lastKeeperSpawn) > 90*time.Second
 		if spawn {
 			a.lastKeeperSpawn = time.Now()
 		}
-		close(done)
+		return dropped || alive != k.Alive || machine != a.machine() || kept != a.kept() || seen != a.remindSeen
 	})
-	<-done
 	if !spawn {
 		return
 	}
-	err := a.bridge.SpawnKeeper()
+	var err error
+	if old {
+		_, err = a.bridge.RunJSON(60*time.Second, "keeper_guard")
+	} else {
+		err = a.bridge.SpawnKeeper()
+	}
 	a.apply(func() {
 		if err != nil {
 			a.logf("启动后台保活失败：%s", err)
@@ -645,7 +804,9 @@ func (a *App) setServerURL(u string, byUser bool) {
 	if u == a.serverURL {
 		return
 	}
-	a.serverURL, a.urlDraft, a.failures = u, u, 0
+	a.serverURL, a.failures = u, 0
+	a.statusJob = nil
+	a.urlDraft.Set(u)
 	if u == "" {
 		a.connected = false
 	}
@@ -674,7 +835,10 @@ func (a *App) discover(manual bool) {
 				return
 			}
 			if n, ok := m["active_assignments"].(float64); ok {
-				a.acct.Active = int(n)
+				if a.acct.Active != int(n) {
+					a.acct.Active = int(n)
+					a.requestAccount()
+				}
 			}
 			u, _ := m["url"].(string)
 			alive, _ := m["app_alive"].(bool)
@@ -713,12 +877,15 @@ func (a *App) touch() {
 	a.once("touch", func() {
 		st, err := a.server.Post(url, "/api/touch", map[string]any{})
 		a.apply(func() {
+			if url != a.serverURL {
+				return
+			}
 			if err != nil {
 				a.flash("续时失败：" + shortErr(err))
 				a.noteAuth(err)
 				return
 			}
-			a.applyStatus(st)
+			a.applyControlStatus(st)
 			a.flash("已续时：闲置倒计时重新开始")
 		})
 	})
@@ -726,9 +893,16 @@ func (a *App) touch() {
 
 func (a *App) activeAccessURL() string {
 	if a.accessMode == "cloudflare" {
-		return normalizeAccessURL(a.cfURL)
+		return normalizeAccessURL(a.cfURL.Peek())
 	}
-	return normalizeAccessURL(a.tsURL)
+	return normalizeAccessURL(a.tsURL.Peek())
+}
+
+func (a *App) activeAccessURLTracked() string {
+	if a.accessMode == "cloudflare" {
+		return normalizeAccessURL(a.cfURL.Get())
+	}
+	return normalizeAccessURL(a.tsURL.Get())
 }
 
 func (a *App) activeProbeAPIKey() string {
@@ -762,19 +936,30 @@ func (a *App) switchTo(id string) {
 	if url == "" || !a.connected || a.switching != "" {
 		return
 	}
-	a.switching, a.switchAt = id, a.now()
+	a.switching, a.switchAt, a.asking = id, a.now(), true
 	doing := "正在加载 "
 	if _, _, online := a.servedModel(); online {
 		doing = "正在切换到 "
 	}
 	a.flash(doing + a.modelName(id) + "，下载并装载要几分钟")
 	ctx := a.ctxK * 1024
-	hf := a.hfToken
+	hf, other := a.hfToken, a.listDiffers()
 	a.once("switch", func() {
+		if other { // the model may be one the instance has not heard of
+			a.pushList()
+		}
 		st, err := a.server.Post(url, "/api/load_model", map[string]any{
 			"model_id": id, "context_length": ctx, "hf_token": hf,
 		})
 		a.apply(func() {
+			if a.switching != id {
+				return // already released
+			}
+			a.asking = false
+			if url != a.serverURL {
+				a.switching = ""
+				return
+			}
 			if err != nil {
 				a.switching = ""
 				a.notify(a.modelName(id)+" 加载失败", shortErr(err))
@@ -783,7 +968,7 @@ func (a *App) switchTo(id string) {
 			}
 			a.lastModel = id
 			_ = a.set.Set(map[string]any{"selectedModelID": id})
-			a.applyStatus(st)
+			a.applyControlStatus(st)
 		})
 	})
 }
@@ -796,39 +981,27 @@ func (a *App) unload(id string) {
 	a.once("unload", func() {
 		st, err := a.server.Post(url, "/api/unload_model", map[string]any{"model_id": id})
 		a.apply(func() {
+			if url != a.serverURL {
+				return
+			}
 			if err != nil {
 				a.flash("卸载失败：" + shortErr(err))
 				a.noteAuth(err)
 				return
 			}
-			a.applyStatus(st)
+			a.applyControlStatus(st)
 			a.flash("已卸载 " + a.modelName(id))
-		})
-	})
-}
-
-func (a *App) setIdle(mins int) {
-	a.idleMin = mins
-	_ = a.set.Set(map[string]any{"idleTimeoutMinutes": mins})
-	url := a.serverURL
-	if url == "" || !a.connected {
-		return
-	}
-	a.once("idle", func() {
-		st, err := a.server.Post(url, "/api/config_idle", map[string]any{"idle_timeout_minutes": mins})
-		a.apply(func() {
-			if err == nil {
-				a.applyStatus(st)
-			} else {
-				a.flash("改自动释放时间失败：" + shortErr(err))
-				a.noteAuth(err)
-			}
 		})
 	})
 }
 
 func (a *App) release() {
 	if a.releasing {
+		return
+	}
+	if a.grab != nil { // released first, it would only grab the next one
+		a.grab.then = a.release
+		a.stopGrab()
 		return
 	}
 	a.releasing = true
@@ -839,13 +1012,15 @@ func (a *App) release() {
 			_, _ = a.server.Post(url, "/api/disconnect", map[string]any{})
 		}
 		m, err := a.bridge.RunJSON(90*time.Second, "stop_all")
-		a.apply(func() { a.finishRelease(m, err) })
+		a.apply(func() { a.finishRelease(m, err); a.requestAccount() })
 		a.refreshAccess()
 	})
 }
 
 func (a *App) finishRelease(m map[string]any, err error) {
 	a.releasing = false
+	leave := a.leaveAfterRelease
+	a.leaveAfterRelease = false
 	if err != nil {
 		a.notify("释放失败", shortErr(err))
 		return
@@ -871,45 +1046,88 @@ func (a *App) finishRelease(m map[string]any, err error) {
 		return
 	}
 	a.setServerURL("", false)
+	a.switching, a.switchAt, a.asking = "", time.Time{}, false
 	a.status, a.connected = nil, false
-	a.hist = [3][]float64{}
 	a.acct.Burn = 0
 	a.accessEpoch++
 	a.access = Access{}
+	a.reminder = reminder{}
+	a.updateTray()
 	a.flash("已释放全部实例，当前扣费 0.00 CU/h")
+	if leave {
+		a.leave()
+	}
 }
 
-func (a *App) wake() {
+func (a *App) wake() { a.startWake(nil) }
+
+// startWake wakes the remembered GPU; with grab, it asks until Colab has one.
+func (a *App) startWake(grab *grabRun) {
 	if a.waking {
 		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	a.waking = true
-	a.wakeCancel, a.wakeCanceled = cancel, false
+	a.waking, a.grab = true, grab
 	a.wakeAt, a.wakeStage, a.wakeLine, a.wakeErr = a.now(), 0, "", ""
 	a.redeploying = a.acct.Active > 0
 	gpu := a.gpu
-	attempts, interval := a.wakeRetryAttempts, a.wakeRetryInterval
-	a.logf("开始唤醒 Colab %s 实例并部署服务端…", gpu)
-	a.once("wake", func() {
-		defer cancel()
+	if a.redeploying && slices.Contains(gpuChoices, a.acct.Accel) {
+		gpu = a.acct.Accel // another type would give this machine back first
+	}
+	a.wakeGPU = gpu
+	args, limit := a.wakeArgs(gpu, grab != nil), 15*time.Minute
+	var started func(io.WriteCloser)
+	if grab == nil {
+		a.logf("开始唤醒 Colab %s 实例并部署服务端…", gpu)
+	} else {
+		a.logf("开始抢 Colab %s：没有空闲机器就一直申请…", gpu)
+		limit = grabLimit
+		started = func(in io.WriteCloser) { a.onMain(func() { grab.bridgeStarted(in) }) }
+	}
+	a.updateTray()
+	if a.disableBackground {
+		return
+	}
+	// A wake can start while the previous one's account request is still in flight.
+	go func() {
 		// A failed wake exits non-zero after printing WAKE_ERROR; the exit status then only
 		// repeats what the user was already told.
 		reported := false
-		err := a.bridge.StreamContext(ctx, func(line string) {
+		accountRequested := false
+		var firstStatus <-chan struct{}
+		err := a.bridge.Stream(func(line string) {
 			a.apply(func() {
-				if a.wakeCanceled {
-					return
-				}
 				switch {
+				case strings.HasPrefix(line, "WAKE_GRAB:"):
+					a.noteGrab(line)
+				case strings.HasPrefix(line, "WAKE_MACHINE:"):
+					active := a.acct.Active
+					a.gotMachine(strings.TrimPrefix(line, "WAKE_MACHINE:"))
+					if active != a.acct.Active {
+						a.requestAccount()
+						accountRequested = true
+					}
 				case strings.HasPrefix(line, "WAKE_URL:"):
 					a.setServerURL(strings.TrimSpace(strings.TrimPrefix(line, "WAKE_URL:")), false)
+					firstStatus = a.requestStatus()
 					a.wakeStage, a.wakeLine = len(wakeStages)-1, "云端服务已就绪"
 					a.logf("云端服务已就绪")
 				case strings.HasPrefix(line, "WAKE_ERROR:"):
 					reported = true
-					a.wakeErr = strings.TrimSpace(strings.TrimPrefix(line, "WAKE_ERROR:"))
-					a.notify("唤醒失败", a.wakeErr)
+					why := strings.TrimSpace(strings.TrimPrefix(line, "WAKE_ERROR:"))
+					if a.grab != nil && a.grab.stopping {
+						if why == grabStopped {
+							a.flash(why) // stopped as asked: no failure to show
+						} else {
+							a.notify("抢机器已停止", why) // with a machine left to see to
+						}
+						return
+					}
+					a.wakeErr = why
+					if a.grab != nil {
+						a.notify("没抢到 "+gpu, why)
+					} else {
+						a.notify("唤醒失败", why)
+					}
 				default:
 					a.logf("%s", strings.TrimSpace(strings.TrimPrefix(line, "WAKE_LOG:")))
 					// The card shows the wake's own progress lines. Whatever else the process
@@ -917,65 +1135,48 @@ func (a *App) wake() {
 					if shown := cleanWakeLine(line); strings.HasPrefix(line, "WAKE_LOG:") || wakeStageOf(shown) >= 0 {
 						a.noteWake(shown)
 					}
+					if a.grab != nil && a.wakeStage > 0 {
+						a.grabbed()
+					}
 				}
 			})
-		}, "wake", "--gpu", gpu,
-			"--retry-attempts", strconv.Itoa(attempts),
-			"--retry-interval", strconv.Itoa(interval))
+		}, limit, started, args...)
 		// Connect before the wake is called done, so the window goes from the wake's last
 		// stage to the connected server without showing "no instance" in between.
-		var url string
-		var canceled bool
-		read := make(chan struct{})
-		a.apply(func() { url, canceled = a.serverURL, a.wakeCanceled; close(read) })
-		<-read
-		if err == nil && !canceled && url != "" {
-			a.pollStatus(url)
+		if firstStatus == nil && err == nil {
+			a.onMain(func() { firstStatus = a.requestStatus() })
+		}
+		if firstStatus != nil {
+			<-firstStatus
 		}
 		a.apply(func() {
-			a.waking = false
-			a.wakeCancel = nil
-			if canceled || errors.Is(err, context.Canceled) {
-				a.wakeErr = ""
-				return
+			g := a.grab
+			a.waking, a.grab = false, nil
+			if !accountRequested || err != nil {
+				a.requestAccount()
 			}
+			a.updateTray()
 			if err != nil && !reported {
 				a.wakeErr = err.Error()
 				a.notify("唤醒失败", a.wakeErr)
 			}
+			if g != nil && g.then != nil {
+				g.then()
+			}
 		})
-		a.refreshAccount()
-	})
+	}()
 }
 
-func (a *App) cancelWake() {
-	if !a.waking {
+// gotMachine takes note of the machine a wake works on: from here on it bills, and what is
+// chosen for it is about this one.
+func (a *App) gotMachine(line string) {
+	var m struct{ Endpoint, Accel string }
+	if json.Unmarshal([]byte(line), &m) != nil || m.Endpoint == "" {
 		return
 	}
-	a.wakeCanceled = true
-	if a.wakeCancel != nil {
-		a.wakeCancel()
-		a.wakeCancel = nil
-	}
-	a.waking = false
-	a.wakeErr = ""
-	a.wakeLine = ""
-	a.flash("已取消唤醒")
-}
-
-func (a *App) setWakeRetry(attempts, interval int) {
-	if attempts < 0 {
-		attempts = 0
-	}
-	if interval < 3 {
-		interval = 3
-	}
-	a.wakeRetryAttempts = attempts
-	a.wakeRetryInterval = interval
-	_ = a.set.Set(map[string]any{
-		"wakeRetryAttempts": attempts,
-		"wakeRetryInterval": interval,
-	})
+	a.acct.Active, a.acct.Endpoint, a.acct.Accel = max(1, a.acct.Active), m.Endpoint, m.Accel
+	a.keep = readKeep(a.paths.Keep)
+	a.updateTray()
 }
 
 func (a *App) setGPU(g string) {
@@ -988,6 +1189,560 @@ func (a *App) setTheme(name string) {
 	_ = a.set.Set(map[string]any{"consoleTheme": name})
 }
 
+func readGroupSet(m map[string]any, key string) map[string]bool {
+	out := map[string]bool{}
+	raw, ok := m[key].([]any)
+	if !ok {
+		return out
+	}
+	for _, item := range raw {
+		v, ok := item.(string)
+		if !ok || strings.TrimSpace(v) == "" {
+			continue
+		}
+		// Unknown-base groups are keyed as " " + m.ID (case-sensitive, leading space);
+		// known-base groups are lowercased repo names.
+		if strings.HasPrefix(v, " ") {
+			out[v] = true
+		} else {
+			out[strings.ToLower(strings.TrimSpace(v))] = true
+		}
+	}
+	return out
+}
+
+func readStringSet(m map[string]any, key string) map[string]bool {
+	out := map[string]bool{}
+	for _, v := range strSlice(m, key) {
+		out[v] = true
+	}
+	return out
+}
+
+func readStringList(m map[string]any, key string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, v := range strSlice(m, key) {
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func readGroupOrder(m map[string]any, key string) []string {
+	raw, ok := m[key].([]any)
+	if !ok {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, item := range raw {
+		v, ok := item.(string)
+		if !ok || strings.TrimSpace(v) == "" {
+			continue
+		}
+		if !strings.HasPrefix(v, " ") {
+			v = strings.ToLower(strings.TrimSpace(v))
+		}
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func (a *App) saveGroupSet(key string, set map[string]bool) {
+	// A pin or restore reads the new order or hidden count inside the
+	// same action, before changed signals the next revision.
+	a.rail = nil
+	keys := make([]string, 0, len(set))
+	for k := range set {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	_ = a.set.Set(map[string]any{key: keys})
+}
+
+func (a *App) saveStringList(key string, list []string) {
+	a.rail = nil
+	if list == nil {
+		list = []string{}
+	}
+	_ = a.set.Set(map[string]any{key: list})
+}
+
+func (a *App) groupFolded(key string) bool { return a.folded[key] }
+
+func (a *App) toggleGroup(key string) {
+	if a.folded == nil {
+		a.folded = map[string]bool{}
+	}
+	if a.folded[key] {
+		delete(a.folded, key)
+	} else {
+		a.folded[key] = true
+	}
+	a.saveGroupSet("collapsedGroups", a.folded)
+}
+
+func (a *App) modelActive(m Model) bool {
+	return a.running(m) || a.switching == m.ID
+}
+
+func (a *App) groupActive(g modelGroup) bool {
+	return slices.ContainsFunc(g.Models, a.modelActive)
+}
+
+func (a *App) cannotHideModel(m Model) string {
+	if a.switching == m.ID {
+		return "正在装载中，稍后再隐藏"
+	}
+	if a.running(m) {
+		return "正在运行中，先切换别的模型再隐藏"
+	}
+	return ""
+}
+
+func (a *App) cannotHide(g modelGroup) string {
+	for _, m := range g.Models {
+		if why := a.cannotHideModel(m); why != "" {
+			return why
+		}
+	}
+	return ""
+}
+
+func (a *App) groupHidden(key string) bool { return a.hidden[key] }
+
+func (a *App) modelHidden(id string) bool { return a.hiddenModels[id] }
+
+func (a *App) setGroupHidden(key string, hide bool) {
+	if a.hidden == nil {
+		a.hidden = map[string]bool{}
+	}
+	if hide {
+		a.hidden[key] = true
+	} else {
+		delete(a.hidden, key)
+	}
+	a.saveGroupSet("hiddenGroups", a.hidden)
+	if !hide && !a.hasHiddenInRail() {
+		a.hiddenOpen = false
+	}
+}
+
+func (a *App) hideGroup(g modelGroup) {
+	if a.cannotHide(g) != "" {
+		return
+	}
+	a.setGroupHidden(g.Key, true)
+	a.say("已隐藏 "+g.label(), func() { a.setGroupHidden(g.Key, false) })
+}
+
+func (a *App) setModelHidden(id string, hide bool) {
+	if a.hiddenModels == nil {
+		a.hiddenModels = map[string]bool{}
+	}
+	if hide {
+		a.hiddenModels[id] = true
+	} else {
+		delete(a.hiddenModels, id)
+	}
+	a.saveGroupSet("hiddenModels", a.hiddenModels)
+	if !hide && !a.hasHiddenInRail() {
+		a.hiddenOpen = false
+	}
+}
+
+func (a *App) hideModel(m Model) {
+	if a.cannotHideModel(m) != "" {
+		return
+	}
+	a.setModelHidden(m.ID, true)
+	a.say("已隐藏 "+m.Name, func() { a.setModelHidden(m.ID, false) })
+}
+
+func (a *App) groupPinned(key string) bool { return a.pinnedGroups[key] }
+
+func (a *App) modelPinned(id string) bool { return a.pinnedModels[id] }
+
+func (a *App) setGroupPinned(key string, pin bool) {
+	if a.pinnedGroups == nil {
+		a.pinnedGroups = map[string]bool{}
+	}
+	if pin {
+		a.pinnedGroups[key] = true
+	} else {
+		delete(a.pinnedGroups, key)
+	}
+	a.saveGroupSet("pinnedGroups", a.pinnedGroups)
+}
+
+// elevateGroup / elevateModel lift the moving item above its siblings immediately so it
+// flies over them along springApple, touch down softly near arrival (phase 2), and release
+// its top ZIndex only after the glide has cleared every sibling (phase 0).
+const (
+	flyTouchdown = 340 * time.Millisecond
+	flyFinish    = 580 * time.Millisecond
+)
+
+func (a *App) startFlight(groupKey, modelID string) {
+	a.flyGen++
+	gen := a.flyGen
+	a.flyingGroup, a.flyingModel, a.flyPhase = groupKey, modelID, 1
+	if !a.disableBackground {
+		time.AfterFunc(flyTouchdown, func() {
+			a.apply(func() {
+				if a.flyGen == gen {
+					a.flyPhase = 2
+				}
+			})
+		})
+		time.AfterFunc(flyFinish, func() {
+			a.apply(func() {
+				if a.flyGen == gen {
+					a.flyingGroup, a.flyingModel, a.flyPhase = "", "", 0
+				}
+			})
+		})
+	}
+}
+
+func (a *App) elevateGroup(key string) { a.startFlight(key, "") }
+
+func (a *App) elevateModel(id string) { a.startFlight("", id) }
+
+func (a *App) settleFlight() {
+	a.flyGen++
+	a.flyingGroup, a.flyingModel, a.flyPhase = "", "", 0
+}
+
+func (a *App) visibleModelIndex(id string) int {
+	for _, g := range a.visibleGroups() {
+		if i := slices.IndexFunc(g.Models, func(m Model) bool { return m.ID == id }); i >= 0 {
+			return i
+		}
+	}
+	return -1
+}
+
+func (a *App) toggleGroupPin(key string) {
+	pin := !a.groupPinned(key)
+	before := slices.IndexFunc(a.visibleGroups(), func(g modelGroup) bool { return g.Key == key })
+	a.setGroupPinned(key, pin)
+	after := slices.IndexFunc(a.visibleGroups(), func(g modelGroup) bool { return g.Key == key })
+	if pin && before >= 0 && after >= 0 && after != before {
+		a.elevateGroup(key)
+	}
+}
+
+func (a *App) setModelPinned(id string, pin bool) {
+	if a.pinnedModels == nil {
+		a.pinnedModels = map[string]bool{}
+	}
+	if pin {
+		a.pinnedModels[id] = true
+	} else {
+		delete(a.pinnedModels, id)
+	}
+	a.saveGroupSet("pinnedModels", a.pinnedModels)
+}
+
+func (a *App) toggleModelPin(id string) {
+	pin := !a.modelPinned(id)
+	before := a.visibleModelIndex(id)
+	a.setModelPinned(id, pin)
+	after := a.visibleModelIndex(id)
+	if pin && before >= 0 && after >= 0 && after != before {
+		a.elevateModel(id)
+	}
+}
+
+// orderedGroups returns all groups with pinned groups first, then custom groupOrder,
+// and within each group pinned models first, then custom modelOrder.
+func (a *App) orderedGroups() []modelGroup {
+	base := groupModels(a.catalog)
+	mRank := make(map[string]int, len(a.modelOrder))
+	for i, id := range a.modelOrder {
+		mRank[id] = i
+	}
+	for i := range base {
+		slices.SortStableFunc(base[i].Models, func(x, y Model) int {
+			px, py := a.modelPinned(x.ID), a.modelPinned(y.ID)
+			if px != py {
+				if px {
+					return -1
+				}
+				return 1
+			}
+			rx, okX := mRank[x.ID]
+			ry, okY := mRank[y.ID]
+			switch {
+			case okX && okY:
+				return rx - ry
+			case okX:
+				return -1
+			case okY:
+				return 1
+			default:
+				return 0
+			}
+		})
+	}
+	gRank := make(map[string]int, len(a.groupOrder))
+	for i, k := range a.groupOrder {
+		gRank[k] = i
+	}
+	slices.SortStableFunc(base, func(x, y modelGroup) int {
+		px, py := a.groupPinned(x.Key), a.groupPinned(y.Key)
+		if px != py {
+			if px {
+				return -1
+			}
+			return 1
+		}
+		rx, okX := gRank[x.Key]
+		ry, okY := gRank[y.Key]
+		switch {
+		case okX && okY:
+			return rx - ry
+		case okX:
+			return -1
+		case okY:
+			return 1
+		default:
+			return 0
+		}
+	})
+	return base
+}
+
+func (a *App) fullGroup(key string) modelGroup {
+	for _, g := range a.groups() {
+		if g.Key == key {
+			return g
+		}
+	}
+	return modelGroup{}
+}
+
+func (a *App) visibleGroup(key string) modelGroup {
+	for _, g := range a.visibleGroups() {
+		if g.Key == key {
+			return g
+		}
+	}
+	return modelGroup{}
+}
+
+type groupSlot struct {
+	Key  string
+	Name string
+	Solo bool
+}
+
+func groupSlotKey(slot groupSlot) string {
+	if slot.Solo {
+		return "1:" + slot.Key
+	}
+	return "N:" + slot.Key
+}
+
+type hiddenModelItem struct {
+	Group modelGroup
+	Model Model
+}
+
+// Every card and the library read the same lists for one revision. Never
+// edit them in place: ui.For can still hold the preceding revision's rows.
+type railLists struct {
+	all, visible, hidden []modelGroup
+	hiddenModels         []hiddenModelItem
+	slots                []groupSlot
+}
+
+func (a *App) lists() *railLists {
+	if a.rail != nil {
+		return a.rail
+	}
+	r := &railLists{all: a.orderedGroups()}
+	r.visible = make([]modelGroup, 0, len(r.all))
+	r.slots = make([]groupSlot, 0, len(r.all))
+	for _, g := range r.all {
+		hidden := a.groupHidden(g.Key)
+		if hidden && !a.groupActive(g) {
+			r.hidden = append(r.hidden, g)
+			continue
+		}
+		// A hidden series in use surfaces whole, even its hidden versions.
+		if len(a.hiddenModels) > 0 {
+			kept := make([]Model, 0, len(g.Models))
+			for _, m := range g.Models {
+				if a.modelHidden(m.ID) && !a.modelActive(m) {
+					r.hiddenModels = append(r.hiddenModels, hiddenModelItem{Group: g, Model: m})
+				} else {
+					kept = append(kept, m)
+				}
+			}
+			if !hidden {
+				g.Models = kept
+			}
+		}
+		if len(g.Models) > 0 {
+			r.visible = append(r.visible, g)
+			// Keep the card mounted when versions reorder, so its rows glide.
+			r.slots = append(r.slots, groupSlot{Key: g.Key, Name: g.Name, Solo: len(g.Models) == 1})
+		}
+	}
+	a.rail = r
+	return r
+}
+
+func (a *App) groups() []modelGroup        { return a.lists().all }
+func (a *App) visibleGroups() []modelGroup { return a.lists().visible }
+
+func (a *App) hasHiddenInRail() bool {
+	r := a.lists()
+	return len(r.hidden) > 0 || len(r.hiddenModels) > 0
+}
+
+// moveSliceItem moves src to dst's slot: before dst when dragging upward, after dst when downward.
+func moveSliceItem(items []string, src, dst string) ([]string, bool) {
+	if src == dst {
+		return items, false
+	}
+	si := slices.Index(items, src)
+	di := slices.Index(items, dst)
+	if si < 0 || di < 0 {
+		return items, false
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if item == src {
+			continue
+		}
+		if item == dst && si > di {
+			out = append(out, src, item)
+		} else if item == dst && si < di {
+			out = append(out, item, src)
+		} else {
+			out = append(out, item)
+		}
+	}
+	return out, true
+}
+
+// reorderGroup drags srcKey onto dstKey in the rail, adopting dstKey's pin partition if crossed.
+func (a *App) reorderGroup(srcKey, dstKey string) {
+	if srcKey == dstKey {
+		return
+	}
+	all := a.groups()
+	keys := make([]string, len(all))
+	for i, g := range all {
+		keys[i] = g.Key
+	}
+	next, ok := moveSliceItem(keys, srcKey, dstKey)
+	if !ok {
+		return
+	}
+	if a.groupPinned(srcKey) != a.groupPinned(dstKey) {
+		a.setGroupPinned(srcKey, a.groupPinned(dstKey))
+	}
+	a.elevateGroup(srcKey)
+	a.groupOrder = next
+	a.saveStringList("groupOrder", a.groupOrder)
+}
+
+// canMoveGroup reports whether key can step by delta (-1 up, +1 down) within its visible pin partition.
+func (a *App) canMoveGroup(key string, delta int) bool {
+	vis := a.visibleGroups()
+	i := slices.IndexFunc(vis, func(g modelGroup) bool { return g.Key == key })
+	j := i + delta
+	if i < 0 || j < 0 || j >= len(vis) {
+		return false
+	}
+	return a.groupPinned(vis[i].Key) == a.groupPinned(vis[j].Key)
+}
+
+func (a *App) moveGroup(key string, delta int) {
+	vis := a.visibleGroups()
+	i := slices.IndexFunc(vis, func(g modelGroup) bool { return g.Key == key })
+	j := i + delta
+	if i < 0 || j < 0 || j >= len(vis) || a.groupPinned(vis[i].Key) != a.groupPinned(vis[j].Key) {
+		return
+	}
+	a.reorderGroup(vis[i].Key, vis[j].Key)
+}
+
+// reorderModel drags srcID onto dstID inside groupKey, adopting dstID's pin partition if crossed.
+func (a *App) reorderModel(groupKey, srcID, dstID string) {
+	if srcID == dstID {
+		return
+	}
+	g := a.fullGroup(groupKey)
+	if len(g.Models) < 2 {
+		return
+	}
+	ids := make([]string, len(g.Models))
+	for i, m := range g.Models {
+		ids[i] = m.ID
+	}
+	nextGroup, ok := moveSliceItem(ids, srcID, dstID)
+	if !ok {
+		return
+	}
+	if a.modelPinned(srcID) != a.modelPinned(dstID) {
+		a.setModelPinned(srcID, a.modelPinned(dstID))
+	}
+	a.elevateModel(srcID)
+	// Rebuild flat modelOrder preserving other groups' relative order and updating this group's order.
+	inGroup := make(map[string]bool, len(nextGroup))
+	for _, id := range nextGroup {
+		inGroup[id] = true
+	}
+	var merged []string
+	inserted := false
+	for _, id := range a.modelOrder {
+		if inGroup[id] {
+			if !inserted {
+				merged = append(merged, nextGroup...)
+				inserted = true
+			}
+			continue
+		}
+		merged = append(merged, id)
+	}
+	if !inserted {
+		merged = append(merged, nextGroup...)
+	}
+	a.modelOrder = merged
+	a.saveStringList("modelOrder", a.modelOrder)
+}
+
+func (a *App) canMoveModel(groupKey, id string, delta int) bool {
+	vg := a.visibleGroup(groupKey)
+	i := slices.IndexFunc(vg.Models, func(m Model) bool { return m.ID == id })
+	j := i + delta
+	if i < 0 || j < 0 || j >= len(vg.Models) {
+		return false
+	}
+	return a.modelPinned(vg.Models[i].ID) == a.modelPinned(vg.Models[j].ID)
+}
+
+func (a *App) moveModel(groupKey, id string, delta int) {
+	vg := a.visibleGroup(groupKey)
+	i := slices.IndexFunc(vg.Models, func(m Model) bool { return m.ID == id })
+	j := i + delta
+	if i < 0 || j < 0 || j >= len(vg.Models) || a.modelPinned(vg.Models[i].ID) != a.modelPinned(vg.Models[j].ID) {
+		return
+	}
+	a.reorderModel(groupKey, vg.Models[i].ID, vg.Models[j].ID)
+}
+
 func (a *App) setAccessMode(mode string) {
 	if mode != "cloudflare" {
 		mode = "tailscale"
@@ -998,18 +1753,19 @@ func (a *App) setAccessMode(mode string) {
 	a.accessMode = mode
 	_ = a.set.Set(map[string]any{"accessMode": mode})
 	a.accessEpoch++
-	a.once("access", a.refreshAccess)
+	a.once("access", a.accessJob())
 }
 
 func (a *App) saveAccessURLs() {
-	a.tsURL = normalizeAccessURL(a.tsURL)
+	ts := normalizeAccessURL(a.tsURL.Peek())
+	a.tsURL.Set(ts)
+	a.accessMode = "tailscale"
 	_ = a.set.Set(map[string]any{
 		"accessMode":         "tailscale",
-		"accessTailscaleURL": a.tsURL,
-		"accessMcpURL":       a.mcpURL,
-		"accessMcpRoot":      a.mcpRoot,
+		"accessTailscaleURL": ts,
+		"accessMcpURL":       a.mcpURL.Peek(),
+		"accessMcpRoot":      a.mcpRoot.Peek(),
 	})
-	a.accessMode = "tailscale"
 	if a.paths.Cloudflare != "" && fileExists(a.paths.Cloudflare) {
 		cur := readCloudflareConfig(a.paths.Cloudflare)
 		if cur.Enabled {
@@ -1021,23 +1777,24 @@ func (a *App) saveAccessURLs() {
 		}
 	}
 	a.accessEpoch++
-	a.once("access", a.refreshAccess)
+	a.once("access", a.accessJob())
 }
 
 func (a *App) saveCloudflareSettings() {
-	a.cfURL = normalizeAccessURL(a.cfURL)
+	cfURL := normalizeAccessURL(a.cfURL.Peek())
+	a.cfURL.Set(cfURL)
 	cur := readCloudflareConfig(a.paths.Cloudflare)
 	cur.Enabled = true
-	cur.PublicURL = a.cfURL
+	cur.PublicURL = cfURL
 	cur.DisableTailscale = a.cfDisableTailscale
-	if tok := strings.TrimSpace(a.cfTokenDraft); tok != "" {
+	if tok := strings.TrimSpace(a.cfTokenDraft.Peek()); tok != "" {
 		cur.Token = tok
 	}
-	if key := strings.TrimSpace(a.cfAPIKeyDraft); key != "" {
+	if key := strings.TrimSpace(a.cfAPIKeyDraft.Peek()); key != "" {
 		cur.APIKey = key
 	}
-	a.cfTokenDraft = ""
-	a.cfAPIKeyDraft = ""
+	a.cfTokenDraft.Set("")
+	a.cfAPIKeyDraft.Set("")
 	if err := writeCloudflareConfig(a.paths.Cloudflare, cur); err != nil {
 		a.flash("保存 Cloudflare 配置失败：" + shortErr(err))
 		return
@@ -1047,7 +1804,7 @@ func (a *App) saveCloudflareSettings() {
 	a.accessMode = "cloudflare"
 	_ = a.set.Set(map[string]any{
 		"accessMode":          "cloudflare",
-		"accessCloudflareURL": a.cfURL,
+		"accessCloudflareURL": cfURL,
 	})
 	if a.connected && a.serverURL != "" {
 		a.pushCloudflareConfig(cur)
@@ -1058,7 +1815,7 @@ func (a *App) saveCloudflareSettings() {
 		a.flash("已保存 Cloudflare 配置（下次唤醒实例自动生效）")
 	}
 	a.accessEpoch++
-	a.once("access", a.refreshAccess)
+	a.once("access", a.accessJob())
 }
 
 func (a *App) generateCloudflareAPIKey() {
@@ -1069,13 +1826,13 @@ func (a *App) generateCloudflareAPIKey() {
 	}
 	cur := readCloudflareConfig(a.paths.Cloudflare)
 	cur.APIKey = key
-	cur.PublicURL = normalizeAccessURL(a.cfURL)
+	cur.PublicURL = normalizeAccessURL(a.cfURL.Peek())
 	cur.DisableTailscale = a.cfDisableTailscale
 	if err := writeCloudflareConfig(a.paths.Cloudflare, cur); err != nil {
 		a.flash("保存 API Key 失败：" + shortErr(err))
 		return
 	}
-	a.cfAPIKeyDraft = ""
+	a.cfAPIKeyDraft.Set("")
 	a.cfAPIKeySet = true
 	a.copy(key, "已生成并复制 API Key（重新加载模型后在云端生效）")
 	if a.connected && a.serverURL != "" && cur.Enabled {
@@ -1118,7 +1875,7 @@ func (a *App) pushCloudflareConfig(cfg CloudflareConfig) {
 				a.flash("下发 Cloudflare 配置失败：" + shortErr(err))
 				return
 			}
-			a.applyStatus(st)
+			a.applyControlStatus(st)
 			if cfg.Enabled {
 				if st.Cloudflare != nil && st.Cloudflare.Error != "" {
 					a.flash("云端 Cloudflare 启动失败：" + st.Cloudflare.Error)

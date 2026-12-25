@@ -39,9 +39,13 @@ type Paths struct {
 	ConfigDir string // %LOCALAPPDATA%\Colab-yoga
 	Settings  string
 	Keeper    string
-	Ledger     string // the official balance as the keeper samples it (colab_yoga_bridge.py ledger_observe)
+	Keep      string // how long each machine is kept (keep.go)
+	Reminders string // what the keeper has to say
+	Ledger    string // the official balance as the keeper samples it (colab_yoga_bridge.py ledger_observe)
+	History    string // past sessions, written only by the bridge
 	Token      string // the server's control token, written by the bridge (wake, discover_url)
 	Cloudflare string // per-user Cloudflare Named Tunnel config & token (mode 0600)
+	Hotswap    string // one-shot non-secret UI state passed across a console hot-swap
 	// Runner scripts with real keys, exported by colab-gpu-llm-service's colab_kernel.py.
 	// Never part of a release package. The first that exists is used; the order matches
 	// resolve_runners_path in bridge/colab_yoga_bridge.py.
@@ -125,9 +129,13 @@ func pathsForOS(goos, local, appDir string) Paths {
 		ConfigDir: cfg,
 		Settings:  filepath.Join(cfg, "settings.json"),
 		Keeper:    filepath.Join(cfg, "keeper.json"),
-		Ledger:     filepath.Join(cfg, "ledger.json"),
+		Keep:      filepath.Join(cfg, "keep.json"),
+		Reminders: filepath.Join(cfg, "reminders.json"),
+		Ledger:    filepath.Join(cfg, "ledger.json"),
+		History:    filepath.Join(cfg, "history.json"),
 		Token:      filepath.Join(cfg, "server_token.json"),
 		Cloudflare: filepath.Join(cfg, "cloudflare_tunnel.json"),
+		Hotswap:    filepath.Join(cfg, "hotswap.json"),
 		Runners:    runnersCandidates(local, appDir, cfg),
 	}
 }
@@ -253,6 +261,20 @@ func num(m map[string]any, key string, def float64) float64 {
 	return def
 }
 
+func strSlice(m map[string]any, key string) []string {
+	raw, ok := m[key].([]any)
+	if !ok {
+		return nil
+	}
+	var out []string
+	for _, item := range raw {
+		if v, ok := item.(string); ok && strings.TrimSpace(v) != "" {
+			out = append(out, strings.TrimSpace(v))
+		}
+	}
+	return out
+}
+
 // ─── Colab-yoga server client ─────────────────────────────────────────────────
 
 type MCPBridge struct {
@@ -273,6 +295,8 @@ func (b *MCPBridge) forwards() bool {
 }
 
 type LLMServer struct {
+	State         modelState `json:"state,omitempty"`
+	unknownState  bool
 	Online        bool       `json:"online"`
 	Alias         string     `json:"alias"`
 	ModelID       string     `json:"model_id"`
@@ -369,7 +393,9 @@ func generateAPIKey() string {
 }
 
 type Status struct {
+	Use            *usageSeconds     `json:"use,omitempty"`
 	ServerVersion  string            `json:"server_version"`
+	RunnersSHA     string            `json:"runners_sha"`
 	GPUName        string            `json:"gpu_name"`
 	VRAMUsed       float64           `json:"vram_used_gb"`
 	VRAMTotal      float64           `json:"vram_total_gb"`
@@ -396,6 +422,24 @@ type Status struct {
 // errUnauthorized is a 401 from the server: the control token is missing or belongs to an
 // earlier deployment. discover_url fetches the current one from the VM.
 var errUnauthorized = errors.New("HTTP 401")
+
+// A rejected load can explain what is still stopping. Keep this user-facing
+// text separate from transport errors and retain the token-recovery signal.
+type loadFailure struct {
+	code    int
+	message string
+}
+
+func (e *loadFailure) Error() string {
+	if e.message != "" {
+		return e.message
+	}
+	return fmt.Sprintf("HTTP %d", e.code)
+}
+
+func (e *loadFailure) Is(target error) bool {
+	return e.code == http.StatusUnauthorized && target == errUnauthorized
+}
 
 // Server talks to the Colab-yoga server's HTTP API. Full status and control calls
 // need the Bearer token the bridge stored in tokenPath (wake, discover_url).
@@ -433,6 +477,16 @@ func (s *Server) do(req *http.Request) (*Status, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/api/load_model") {
+		failure := &loadFailure{code: resp.StatusCode}
+		var problem struct {
+			Message string `json:"message"`
+		}
+		if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&problem) == nil {
+			failure.message = strings.TrimSpace(problem.Message)
+		}
+		return nil, failure
+	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		return nil, errUnauthorized
 	}
@@ -522,31 +576,28 @@ func (b *Bridge) RunJSON(timeout time.Duration, args ...string) (map[string]any,
 	return nil, fmt.Errorf("bridge gave no JSON: %s", strings.TrimSpace(tail))
 }
 
-// Stream runs a long subcommand (wake) and hands each output line to onLine. A wake
-// takes a few minutes at most; past the limit the process is killed.
-func (b *Bridge) Stream(onLine func(string), args ...string) error {
-	return b.StreamContext(context.Background(), onLine, args...)
-}
-
-func (b *Bridge) StreamContext(ctx context.Context, onLine func(string), args ...string) error {
+// Stream runs a long subcommand (wake) and hands each output line to onLine; past the limit
+// the process is killed. With started, the process reads from a pipe, which started gets.
+func (b *Bridge) Stream(onLine func(string), limit time.Duration, started func(io.WriteCloser), args ...string) error {
 	cmd := b.cmd(b.p.Python, args...)
+	var in io.WriteCloser
+	if started != nil {
+		var err error
+		if in, err = cmd.StdinPipe(); err != nil {
+			return err
+		}
+	}
 	pr, pw := io.Pipe()
 	cmd.Stdout, cmd.Stderr = pw, pw
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	if started != nil {
+		started(in)
+	}
 	waited := make(chan error, 1)
 	go func() { waited <- cmd.Wait(); pw.Close() }()
-	stopWatch := make(chan struct{})
-	defer close(stopWatch)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = cmd.Process.Kill()
-		case <-stopWatch:
-		}
-	}()
-	timer := time.AfterFunc(2*time.Hour, func() { _ = cmd.Process.Kill() })
+	timer := time.AfterFunc(limit, func() { _ = cmd.Process.Kill() })
 	defer timer.Stop()
 	sc := bufio.NewScanner(pr)
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
@@ -556,15 +607,9 @@ func (b *Bridge) StreamContext(ctx context.Context, onLine func(string), args ..
 		}
 	}
 	if err := sc.Err(); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
 		return err
 	}
 	if err := <-waited; err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
 		return fmt.Errorf("bridge exited: %w", err)
 	}
 	return nil
@@ -586,6 +631,8 @@ type Keeper struct {
 	Beats      int
 	LastBeat   time.Time
 	ExitReason string
+	Rev        int    // which rules it follows
+	Endpoint   string // the machine it keeps
 }
 
 func readKeeper(path string) Keeper {
@@ -594,11 +641,16 @@ func readKeeper(path string) Keeper {
 	if err != nil || json.Unmarshal(b, &m) != nil {
 		return Keeper{}
 	}
-	k := Keeper{Beats: int(num(m, "beats", 0)), ExitReason: str(m, "exit_reason", "")}
+	k := Keeper{Beats: int(num(m, "beats", 0)), ExitReason: str(m, "exit_reason", ""), Rev: int(num(m, "rev", 1)), Endpoint: str(m, "endpoint", "")}
 	if ts := num(m, "last_beat_ts", 0); ts > 0 {
 		k.LastBeat = time.Unix(int64(ts), 0)
 	}
-	k.Alive = k.ExitReason == "" && pidAlive(int(num(m, "pid", 0)))
+	pid := int(num(m, "pid", 0))
+	k.Alive = k.ExitReason == "" && pidAlive(pid)
+	if began := pidStarted(pid); k.Alive && !began.IsZero() && num(m, "started", 0) > 0 {
+		// After a restart of the PC the number may be another program's.
+		k.Alive = began.Sub(time.Unix(int64(num(m, "started", 0)), 0)).Abs() < 2*time.Minute
+	}
 	return k
 }
 
@@ -654,7 +706,11 @@ func readLedger(path string) Ledger {
 	if err != nil || json.Unmarshal(b, &m) != nil {
 		return Ledger{}
 	}
-	l := Ledger{Balance: num(m, "balance", 0), CheckedAt: unixTime(num(m, "checked_ts", 0)),
+	balance, ok := m["balance"].(float64)
+	if !ok {
+		return Ledger{}
+	}
+	l := Ledger{Balance: balance, CheckedAt: unixTime(num(m, "checked_ts", 0)),
 		Active: int(num(m, "active", 0)), OfficialRate: num(m, "official_rate", 0),
 		PollEvery: time.Duration(num(m, "poll_s", 15) * float64(time.Second))}
 	if s, ok := m["session"].(map[string]any); ok {
@@ -854,6 +910,10 @@ func getJSONAuth(u, apiKey string, v any) error {
 	return json.NewDecoder(resp.Body).Decode(v)
 }
 
+func getJSON(u string, v any) error {
+	return getJSONAuth(u, "", v)
+}
+
 func probeLlama(base string) LlamaProbe {
 	return probeLlamaAuth(base, "")
 }
@@ -868,6 +928,10 @@ func probeLlamaAuth(base, apiKey string) LlamaProbe {
 	var health map[string]any
 	if err := getJSONAuth(base+"/health", "", &health); err != nil {
 		p.Err = shortErr(err)
+		return p
+	}
+	if loaded, ok := health["loaded"].(bool); ok && !loaded {
+		p.Err = "模型未加载"
 		return p
 	}
 	p.OK = true
@@ -905,6 +969,9 @@ func probeLlamaAuth(base, apiKey string) LlamaProbe {
 }
 
 func shortErr(err error) string {
+	if load, ok := err.(*loadFailure); ok {
+		return load.Error()
+	}
 	s := err.Error()
 	switch {
 	case strings.Contains(s, "connection reset"), strings.Contains(s, "forcibly closed"):
