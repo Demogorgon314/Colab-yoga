@@ -22,6 +22,7 @@ import threading
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import deque
 from datetime import datetime
@@ -1749,10 +1750,16 @@ def get_cloudflare_status() -> Dict[str, Any]:
     }
 
 
-def _prepare_runner_code(code: str, disable_tailscale: bool = False, has_env_api_key: bool = False) -> str:
+def _prepare_runner_code(
+    code: str,
+    disable_tailscale: bool = False,
+    has_env_api_key: bool = False,
+    public_url: str = "",
+) -> str:
     """Adapt a colab_kernel runner script in memory (never rewriting the runners file on disk):
     - skip Tailscale download/startup when Cloudflare-only mode is active;
-    - honor LLAMA_API_KEY in the runner's own localhost warmup calls when set."""
+    - allow Cloudflare public_url in llama-server --cors-origins and Strata allowed_hosts / trusted_origins;
+    - honor LLAMA_API_KEY in KEY_FILE and localhost warmup calls when set."""
     out = code
     if disable_tailscale and "def prepare_tailscale():" in out:
         guard = (
@@ -1771,12 +1778,48 @@ def _prepare_runner_code(code: str, disable_tailscale: bool = False, has_env_api
             "    if False:",
             1,
         )
-    if has_env_api_key and "AUTH = {'Authorization': 'Bearer ' + KEY}" in out:
-        out = out.replace(
-            "AUTH = {'Authorization': 'Bearer ' + KEY}",
-            "AUTH = {'Authorization': 'Bearer ' + (os.environ.get('LLAMA_API_KEY') or KEY)}",
-            1,
-        )
+    if public_url and public_url.strip():
+        parsed = urllib.parse.urlparse(public_url.strip())
+        host = (parsed.hostname or "").strip()
+        netloc = (parsed.netloc or host).strip()
+        scheme = (parsed.scheme or "https").strip()
+        if host and netloc:
+            cf_origin = f"{scheme}://{netloc}"
+            cf_alt = f"http://{netloc}" if scheme == "https" else f"https://{netloc}"
+            cors_target = "'--cors-origins', ','.join((f'http://{SERVICE_FQDN}:443', f'https://{SERVICE_FQDN}')),"
+            if cors_target in out:
+                out = out.replace(
+                    cors_target,
+                    f"'--cors-origins', ','.join((f'http://{{SERVICE_FQDN}}:443', f'https://{{SERVICE_FQDN}}', {cf_origin!r}, {cf_alt!r})),",
+                    1,
+                )
+            hosts_target = "'allowed_hosts': [SERVICE_FQDN],"
+            if hosts_target in out:
+                out = out.replace(
+                    hosts_target,
+                    f"'allowed_hosts': [SERVICE_FQDN, {host!r}],",
+                    1,
+                )
+            origins_target = "'trusted_origins': [f'http://{SERVICE_FQDN}:443', f'https://{SERVICE_FQDN}', f'http://{SERVICE_FQDN}'],"
+            if origins_target in out:
+                out = out.replace(
+                    origins_target,
+                    f"'trusted_origins': [f'http://{{SERVICE_FQDN}}:443', f'https://{{SERVICE_FQDN}}', f'http://{{SERVICE_FQDN}}', {cf_origin!r}, {cf_alt!r}],",
+                    1,
+                )
+    if has_env_api_key:
+        if "KEY_FILE.write_text(KEY + '\\n', encoding='utf-8', newline='')" in out:
+            out = out.replace(
+                "KEY_FILE.write_text(KEY + '\\n', encoding='utf-8', newline='')",
+                "KEY_FILE.write_text((os.environ.get('LLAMA_API_KEY') or KEY) + '\\n', encoding='utf-8', newline='')",
+                1,
+            )
+        if "AUTH = {'Authorization': 'Bearer ' + KEY}" in out:
+            out = out.replace(
+                "AUTH = {'Authorization': 'Bearer ' + KEY}",
+                "AUTH = {'Authorization': 'Bearer ' + (os.environ.get('LLAMA_API_KEY') or KEY)}",
+                1,
+            )
     return out
 
 
@@ -2082,6 +2125,7 @@ def _run_kernel_llm_boot(target_id: str, hf_token: str = "") -> Tuple[bool, str]
             info["code"],
             disable_tailscale=disable_ts,
             has_env_api_key=bool(cf_api_key),
+            public_url=cf_cfg["public_url"] if cf_cfg["enabled"] else "",
         )
         with _RUNNER_LOCK:
             if _RUNNER["cancelled"]:

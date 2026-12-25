@@ -2653,9 +2653,19 @@ class CloudflareTunnelTests(unittest.TestCase):
 
         sample = (
             "import os\n"
+            "from pathlib import Path\n"
             "KEY = 'old-key'\n"
+            "KEY_FILE = Path(KEY_PATH)\n"
+            "KEY_FILE.write_text(KEY + '\\n', encoding='utf-8', newline='')\n"
             "AUTH = {'Authorization': 'Bearer ' + KEY}\n"
             "SERVICE_FQDN = 'a.example.ts.net'\n"
+            "ARGS = [\n"
+            "    '--cors-origins', ','.join((f'http://{SERVICE_FQDN}:443', f'https://{SERVICE_FQDN}')),\n"
+            "]\n"
+            "STRATA = {\n"
+            "    'allowed_hosts': [SERVICE_FQDN],\n"
+            "    'trusted_origins': [f'http://{SERVICE_FQDN}:443', f'https://{SERVICE_FQDN}', f'http://{SERVICE_FQDN}'],\n"
+            "}\n"
             "def ts(*a): return type('R', (), {'stdout': ''})()\n"
             "def prepare_tailscale():\n"
             "    ts('up')\n"
@@ -2664,17 +2674,28 @@ class CloudflareTunnelTests(unittest.TestCase):
             "    if SERVICE_FQDN not in status:\n"
             "        raise RuntimeError('Service 未生效')\n"
         )
-        patched = srv._prepare_runner_code(sample, disable_tailscale=True, has_env_api_key=True)
+        patched = srv._prepare_runner_code(
+            sample,
+            disable_tailscale=True,
+            has_env_api_key=True,
+            public_url="https://qwen.example.com",
+        )
         ast.parse(patched)
-        ns = {}
-        with mock.patch.dict(os.environ, {"COLAB_YOGA_DISABLE_TAILSCALE": "1", "LLAMA_API_KEY": "sk-new"}):
-            exec(compile(patched, "<test>", "exec"), ns)
-            self.assertEqual(ns["AUTH"]["Authorization"], "Bearer sk-new")
-            # prepare_tailscale must return early without invoking ts('up')
-            called = []
-            ns["ts"] = lambda *a: called.append(a)
-            ns["prepare_tailscale"]()
-            self.assertEqual(called, [])
+        with tempfile.TemporaryDirectory() as td:
+            key_path = os.path.join(td, ".llama-api-key")
+            ns = {"KEY_PATH": key_path}
+            with mock.patch.dict(os.environ, {"COLAB_YOGA_DISABLE_TAILSCALE": "1", "LLAMA_API_KEY": "sk-new"}):
+                exec(compile(patched, "<test>", "exec"), ns)
+                self.assertEqual(ns["AUTH"]["Authorization"], "Bearer sk-new")
+                self.assertEqual(open(key_path, encoding="utf-8").read().strip(), "sk-new")
+                self.assertIn("https://qwen.example.com", ns["ARGS"][1])
+                self.assertIn("qwen.example.com", ns["STRATA"]["allowed_hosts"])
+                self.assertIn("https://qwen.example.com", ns["STRATA"]["trusted_origins"])
+                # prepare_tailscale must return early without invoking ts('up')
+                called = []
+                ns["ts"] = lambda *a: called.append(a)
+                ns["prepare_tailscale"]()
+                self.assertEqual(called, [])
 
     def test_llama_8081_request_adds_bearer_only_when_key_present(self) -> None:
         with tempfile.TemporaryDirectory() as td:
