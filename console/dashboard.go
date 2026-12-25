@@ -316,6 +316,10 @@ func (a *App) modelCard(c *ui.Context, p Palette) ui.Element {
 			}
 			ui.Text(c.Key("wake-line"), line).FontSize(13).TextColor(p.Text2).SingleLine().Tooltip(line).
 				ContentTransition(crossfade).Transition(liveMotion)
+			ui.Row(c.Key("wake-actions")).Gap(8).Transition(liveMotion).Children(func() {
+				outlineButton(c.Key("cancel-wake"), p, "取消唤醒").Padding(4, 12).
+					Tooltip("立即停止本次申请或重试").OnClick(a.cancelWake)
+			})
 		case failed:
 			stageTrack(c, p, "wake-track", wakeStages, a.wakeStage, true)
 			ui.Text(c.Key("wake-line"), a.wakeErr).FontSize(13).TextColor(p.Danger).Pretty().ContentTransition(crossfade).Transition(liveMotion)
@@ -334,16 +338,31 @@ func (a *App) modelCard(c *ui.Context, p Palette) ui.Element {
 			ui.Text(c.Key("alias"), alias).Font(fontMono).FontSize(12).TextColor(p.Text3).SingleLine().Tooltip(alias).
 				ContentTransition(morph).Transition(liveMotion)
 		}
-		if m != nil && !loading {
-			ui.Row(c.Key("chips-" + m.ID)).Wrap().Gap(6).Transition(liveMotion).Children(func() {
-				for _, tag := range m.Tags {
-					chip(c, p, tag)
-				}
-				if m.SizeGB > 0 {
-					chip(c, p, fmt.Sprintf("%.1f GB", m.SizeGB))
+		hasLiveChips := st != nil && a.connected && st.LLM != nil && st.LLM.Online && (st.LLM.Speculative || st.LLM.SlotsTotal > 1)
+		if !loading && (m != nil || a.ctxTokens() > 0 || hasLiveChips) {
+			chipKey := "live"
+			if m != nil {
+				chipKey = m.ID
+			}
+			ui.Row(c.Key("chips-" + chipKey)).Wrap().Gap(6).Transition(liveMotion).Children(func() {
+				if m != nil {
+					for _, tag := range m.Tags {
+						chip(c, p, tag)
+					}
+					if m.SizeGB > 0 {
+						chip(c, p, fmt.Sprintf("%.1f GB", m.SizeGB))
+					}
 				}
 				if n := a.ctxTokens(); n > 0 {
-					chip(c, p, fmt.Sprintf("%dK 上下文", n/1024))
+					chip(c, p, formatCtxLabel(n))
+				}
+				if st != nil && a.connected && st.LLM != nil && st.LLM.Online {
+					if st.LLM.Speculative {
+						chip(c, p, "MTP 加速")
+					}
+					if st.LLM.SlotsTotal > 1 {
+						chip(c, p, fmt.Sprintf("%d 路并行", st.LLM.SlotsTotal))
+					}
 				}
 			})
 		}
@@ -370,15 +389,62 @@ func (a *App) modelCard(c *ui.Context, p Palette) ui.Element {
 		}
 		// With no server and no model answering there is nothing to count: no row of dashes.
 		if st != nil && a.connected || a.access.Llama.OK {
-			ui.Row(c.Key("metrics")).Wrap().GapX(32).GapY(12).Transition(liveMotion).Children(func() {
-				slots, last := "—", "—"
+			ui.Row(c.Key("metrics")).Wrap().GapX(28).GapY(12).Transition(liveMotion).Children(func() {
+				slots, slotsSub, slotsCol := "—", "", p.Text
+				speed, speedSub, speedCol := "—", "", p.Text
+				ctxVal, ctxSub := "", ""
+				last := "—"
 				if st != nil && st.LLM != nil && st.LLM.Online && a.connected {
-					slots = fmt.Sprintf("%d / %d 忙", st.LLM.SlotsBusy, st.LLM.SlotsTotal)
-					last = ago(st.LLM.LastActiveAge)
+					llm := st.LLM
+					slots = fmt.Sprintf("%d / %d 忙", llm.SlotsBusy, llm.SlotsTotal)
+					last = ago(llm.LastActiveAge)
+					switch {
+					case llm.SlotsBusy > 1:
+						slotsSub, slotsCol = fmt.Sprintf("并行 %d 路", llm.SlotsBusy), p.Accent
+					case llm.SlotsBusy == 1 && llm.Phase == "prefill":
+						slotsSub, slotsCol = "Prefill 中", p.Accent
+					case llm.SlotsBusy == 1:
+						slotsSub, slotsCol = "生成中", p.Success
+					default:
+						slotsSub = "空闲"
+					}
+					switch {
+					case llm.DecodeTPS > 0:
+						speed = fmt.Sprintf("%.1f tok/s", llm.DecodeTPS)
+						speedCol = p.Success
+						if llm.SlotsBusy > 1 {
+							speedSub = "实时并行总吞吐"
+						} else {
+							speedSub = "实时生成"
+						}
+					case llm.Phase == "prefill":
+						speedCol = p.Accent
+						if llm.PrefillTPS > 0 {
+							speed = fmt.Sprintf("%.0f tok/s", llm.PrefillTPS)
+							speedSub = "输入 Prefill"
+						} else {
+							speed = "Prefill…"
+							speedSub = "处理提示词"
+						}
+					case llm.LastDecodeTPS > 0:
+						speed = fmt.Sprintf("%.1f tok/s", llm.LastDecodeTPS)
+						speedSub = "上次生成"
+						speedCol = p.Text2
+					}
+					if llm.CtxUsedTokens > 0 {
+						ctxVal = formatTokenCount(llm.CtxUsedTokens)
+						if llm.CacheHitPct >= 0 {
+							ctxSub = fmt.Sprintf("缓存命中 %.1f%%", llm.CacheHitPct)
+						}
+					}
 				} else if a.access.Llama.OK {
 					slots = fmt.Sprintf("%d / %d 忙", a.access.Llama.SlotsBusy, a.access.Llama.SlotsTotal)
 				}
-				metricRoll(c, p, "推理槽位", slots, "", 16, p.Text, numeric)
+				metricRoll(c, p, "生成速度", speed, speedSub, 16, speedCol, numeric)
+				metricRoll(c, p, "推理槽位", slots, slotsSub, 16, slotsCol, numeric)
+				if ctxVal != "" {
+					metricRoll(c, p, "当前上下文", ctxVal, ctxSub, 16, p.Text, numeric)
+				}
 				metric(c, p, "最近一次推理", last, "", 16, p.Text)
 				mcpText, mcpCol := a.mcpSummary(p)
 				metric(c, p, "本机 MCP", mcpText, "", 16, mcpCol)
@@ -477,10 +543,46 @@ func chip(c *ui.Context, p Palette, text string) {
 	})
 }
 
+func formatCtxLabel(tokens int) string {
+	if tokens >= 1048576 && tokens%1048576 == 0 {
+		return fmt.Sprintf("%dM 上下文", tokens/1048576)
+	}
+	return fmt.Sprintf("%dK 上下文", tokens/1024)
+}
+
+func formatTokenCount(tokens int) string {
+	switch {
+	case tokens >= 1000000:
+		return fmt.Sprintf("%.2fM", float64(tokens)/1e6)
+	case tokens >= 1000:
+		return fmt.Sprintf("%.1fK", float64(tokens)/1000)
+	default:
+		return fmt.Sprintf("%d", tokens)
+	}
+}
+
+func normalizeTPSHist(hist []float64) []float64 {
+	if len(hist) == 0 {
+		return nil
+	}
+	peak := 50.0
+	for _, v := range hist {
+		if v > peak {
+			peak = v
+		}
+	}
+	ceiling := peak * 1.15
+	out := make([]float64, len(hist))
+	for i, v := range hist {
+		out[i] = clamp01(v / ceiling)
+	}
+	return out
+}
+
 // ─── Hardware ─────────────────────────────────────────────────────────────────
 
 func (a *App) hardwareCard(c *ui.Context, p Palette) {
-	card(c, p, 3, "硬件", "近 2 分钟走势，每 2.5 秒一个点", nil, func() {
+	card(c, p, 3, "硬件与吞吐", "近 2 分钟走势，每 2.5 秒一个点", nil, func() {
 		ui.Row(c).Wrap().Gap(14).AlignItems(ui.Stretch).Children(func() {
 			st := a.status
 			on := st != nil && a.connected
@@ -491,9 +593,23 @@ func (a *App) hardwareCard(c *ui.Context, p Palette) {
 				return fmt.Sprintf("%.1f / %.0f GB", used, total)
 			}
 			var vu, vt, ru, rt, du, dt float64
+			tpsVal := "—"
 			if on {
 				vu, vt, ru, rt, du, dt = st.VRAMUsed, st.VRAMTotal, st.RAMUsed, st.RAMTotal, st.DiskUsed, st.DiskTotal
+				if st.LLM != nil && st.LLM.Online {
+					switch {
+					case st.LLM.DecodeTPS > 0:
+						tpsVal = fmt.Sprintf("%.1f tok/s", st.LLM.DecodeTPS)
+					case st.LLM.Phase == "prefill":
+						tpsVal = "Prefill 中"
+					case st.LLM.LastDecodeTPS > 0:
+						tpsVal = fmt.Sprintf("空闲 · 上次 %.1f", st.LLM.LastDecodeTPS)
+					default:
+						tpsVal = "0.0 tok/s"
+					}
+				}
 			}
+			a.sparkTile(c, p, "推理速度", tpsVal, normalizeTPSHist(a.tpsHist), p.Success)
 			a.sparkTile(c, p, "GPU 显存", val(vu, vt), a.hist[0], p.ChartVRAM)
 			a.sparkTile(c, p, "系统内存", val(ru, rt), a.hist[1], p.ChartRAM)
 			a.sparkTile(c, p, "实例磁盘", val(du, dt), a.hist[2], p.ChartDisk)
@@ -604,25 +720,69 @@ func (a *App) accessCard(c *ui.Context, p Palette) {
 	})
 }
 
+func (a *App) hasRunnerAPIKey(modelID string) bool {
+	if a.accessMode == "cloudflare" && a.cfAPIKeySet {
+		return true
+	}
+	if m := a.modelByID(modelID); m != nil && m.HasAPIKey {
+		return true
+	}
+	for i := range a.catalog {
+		if a.catalog[i].HasAPIKey {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) copyAPIKey(modelID string) {
+	if a.accessMode == "cloudflare" {
+		if key := readCloudflareConfig(a.paths.Cloudflare).APIKey; key != "" {
+			a.copy(key, "已复制 API Key")
+			return
+		}
+	}
+	key := readRunnerAPIKey(a.paths.runnersFile(), modelID)
+	if key == "" {
+		a.flash("未找到已配置的 API Key")
+		return
+	}
+	a.copy(key, "已复制 API Key")
+}
+
 func (a *App) waysIn() []wayIn {
 	acc := a.access
-	ts := a.tsURL
+	isCF := a.accessMode == "cloudflare"
+	ts := a.activeAccessURL()
 	api := ""
 	if ts != "" {
 		api = ts + "/v1"
 	}
 	checking := acc.At.IsZero()
 	down := fmt.Sprintf("不通（%s）：云端没有模型在跑，或这台电脑没连上 Tailscale。", acc.Llama.Err)
-	_, alias, _ := a.servedModel()
+	if isCF {
+		down = fmt.Sprintf("不通（%s）：云端没有模型在跑，或 Cloudflare Tunnel 尚未连通。", acc.Llama.Err)
+	}
+	curID, alias, _ := a.servedModel()
+	hasKey := a.hasRunnerAPIKey(curID)
 
-	web := wayIn{title: "网页对话", value: ts, actions: []action{{"打开", a.openWeb}, {"复制", func() { a.copy(ts, "已复制网页地址") }}}}
-	apiW := wayIn{title: "OpenAI 兼容 API", value: api, actions: []action{
+	webActions := []action{{"打开", a.openWeb}, {"复制", func() { a.copy(ts, "已复制网页地址") }}}
+	apiActions := []action{
 		{"复制地址", func() { a.copy(api, "已复制 API 地址") }},
 		{"复制模型名", func() { a.copy(alias, "已复制模型名") }},
-	}}
+	}
+	if hasKey {
+		apiActions = append(apiActions, action{"复制 API Key", func() { a.copyAPIKey(curID) }})
+	}
+	web := wayIn{title: "网页对话", value: ts, actions: webActions}
+	apiW := wayIn{title: "OpenAI 兼容 API", value: api, actions: apiActions}
 	switch {
 	case ts == "":
-		web.state, web.note = "idle", "没配置 Tailscale 地址，去「连接」页填写。"
+		if isCF {
+			web.state, web.note = "idle", "没配置 Cloudflare 公网地址，去「连接」页填写。"
+		} else {
+			web.state, web.note = "idle", "没配置 Tailscale 地址，去「连接」页填写。"
+		}
 		apiW.state, apiW.note = web.state, web.note
 	case checking:
 		web.state, web.note = "idle", "检测中…"
@@ -631,8 +791,22 @@ func (a *App) waysIn() []wayIn {
 		web.state, web.note = "idle", "没有实例。唤醒并加载模型后可用。"
 		apiW.state, apiW.note = web.state, web.note
 	case acc.Llama.OK:
-		web.state, web.note = "ok", "浏览器直接打开 llama-server 网页界面；只在 tailnet 内可见，免密钥。首次打开要下载约 3 MB 页面资源，之后走缓存。"
-		apiW.state, apiW.note = "ok", "模型名 "+alias+"；tailnet 内无需 API Key。"
+		unauthPublic := isCF && a.status != nil && a.status.Cloudflare != nil &&
+			a.status.Cloudflare.LLMAuthActive != nil && !*a.status.Cloudflare.LLMAuthActive
+		switch {
+		case unauthPublic:
+			web.state, web.note = "warn", "公网已暴露但当前模型未开启 API Key 鉴权！请先在「连接」页配置 API Key 后重新加载模型。"
+			apiW.state, apiW.note = "warn", "模型名 "+alias+"；当前未开启公网 API Key 鉴权，建议在「连接」页生成 Key 并重新加载模型。"
+		case isCF && hasKey:
+			web.state, web.note = "ok", "已通过 Cloudflare Tunnel 暴露公网 HTTPS；首次对话需在右上角设置中填入 API Key（右侧 OpenAI 卡片可一键复制）。"
+			apiW.state, apiW.note = "ok", "模型名 "+alias+"；经 Cloudflare Tunnel 访问，已启用 API Key（不明文显示，点下方按钮一键复制）。"
+		case hasKey:
+			web.state, web.note = "ok", "浏览器直接打开 llama-server 网页界面；首次对话需在右上角设置中填入 API Key（右侧 OpenAI 卡片可一键复制）。"
+			apiW.state, apiW.note = "ok", "模型名 "+alias+"；已启用 API Key（不明文显示，点下方按钮一键复制）。"
+		default:
+			web.state, web.note = "ok", "浏览器直接打开 llama-server 网页界面；只在 tailnet 内可见，免密钥。首次打开要下载约 3 MB 页面资源，之后走缓存。"
+			apiW.state, apiW.note = "ok", "模型名 "+alias+"；tailnet 内无需 API Key。"
+		}
 	default:
 		web.state, web.note = "down", down
 		apiW.state, apiW.note = "down", down
@@ -650,7 +824,11 @@ func (a *App) waysIn() []wayIn {
 	case mg.ProviderID == "" && !mg.Installed:
 		mag.state, mag.note = "idle", "未安装 Magpie（可选，直接用 OpenAI 兼容 API 的 /v1 接口即可）。"
 	case mg.ProviderID == "":
-		mag.state, mag.note = "warn", "Magpie 里没有指向这个 Tailscale 地址的供应商。"
+		if isCF {
+			mag.state, mag.note = "warn", "Magpie 里没有指向这个 Cloudflare 地址的供应商。"
+		} else {
+			mag.state, mag.note = "warn", "Magpie 里没有指向这个 Tailscale 地址的供应商。"
+		}
 	case mg.Off:
 		mag.state, mag.note = "warn", fmt.Sprintf("「%s」供应商在 Magpie 里是关闭的，各 agent 选不到 %s/*；在 Magpie 里打开即可。", mg.ProviderName, mg.ProviderID)
 	case a.noRuntime():

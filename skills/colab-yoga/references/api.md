@@ -20,6 +20,7 @@ The token is the `token` field of `%LOCALAPPDATA%\Colab-yoga\server_token.json`,
 | POST | `/api/unload_model` | Bearer | `{"model_id": "<slug, optional>"}` | Stops `:8081` and a boot still running. A `model_id` that is not the served one is a no-op. Returns the status. |
 | POST | `/api/touch` | Bearer | `{}` | Resets the idle countdown. Returns the status. |
 | POST | `/api/config_idle` | Bearer | `{"idle_timeout_minutes": <int>}` | Sets the automatic-release timeout (default 30). `0` (negatives become 0) turns it off, so the runtime bills until someone releases it. Also resets the countdown. Returns the status. |
+| POST | `/api/config_cloudflare` | Bearer | `{"enabled": <bool>, "token": "<optional>", "public_url": "<optional>", "disable_tailscale": <bool, optional>, "api_key": "<optional>"}` | Configures and starts/stops a Cloudflare Named Tunnel (`cloudflared`) exposing `:8081`. Secrets are stored with mode `0600`, passed only via environment variables (`TUNNEL_TOKEN`, `LLAMA_API_KEY`), and never returned by any endpoint. Returns the status. |
 | POST | `/api/disconnect` | Bearer | `{}` | Releases this runtime now, ending every chat on it. Returns `{"ok": true|false, "message": "..."}`. |
 
 ## Status fields
@@ -32,7 +33,8 @@ The token is the `token` field of `%LOCALAPPDATA%\Colab-yoga\server_token.json`,
 - `idle_timeout_minutes`, `idle_remaining_seconds` (-1 when the automatic release is off)
 - `loaded_model_ids`, `context_length`
 - `is_downloading`, `is_loading_vram`, `task_progress`, `task_message`, `console_lines`
-- `llm_server`: `{online, alias, model_id, slots_total, slots_busy, n_ctx_per_slot, tokens_seen, last_active_age_s, mcp_bridge: {listening, owner, reachable, error, configured, checked_age_s}}`; `mcp_bridge.configured` (bool) is true when the runners file sets a `local_tailscale_ip` to forward the MCP to, and false means forwarding is off by choice, not a fault
+- `llm_server`: `{online, alias, model_id, slots_total, slots_busy, n_ctx_per_slot, tokens_seen, decode_tps, last_decode_tps, prefill_tps, phase, speculative, ctx_used_tokens, cache_hit_pct, last_active_age_s, mcp_bridge: {listening, owner, reachable, error, configured, checked_age_s}}`; `mcp_bridge.configured` (bool) is true when the runners file sets a `local_tailscale_ip` to forward the MCP to, and false means forwarding is off by choice, not a fault
+- `cloudflare_tunnel`: `{enabled, configured, running, pid, public_url, disable_tailscale, api_key_configured, llm_auth_active, error}` (never includes raw secrets)
 
 `llm_server.model_id` is the runner slug whose `alias` llama-server reports on `:8081`, and `""` when that alias is not in the runners file; `loaded_model_ids` then lists the alias instead. `llm_server.online` false means no model is serving.
 

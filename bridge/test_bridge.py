@@ -865,6 +865,7 @@ class LocalMcpTests(unittest.TestCase):
         self._patch(cb, "local_mcp_tunnel_configured", self._saved[(cb, "local_mcp_tunnel_configured")])
         runners = self.tmp / "runners.json"
         self._patch(cb, "resolve_runners_path", lambda: str(runners))
+        self._patch(cb, "cloudflare_config_path", lambda: str(self.tmp / "cloudflare_tunnel.json"))
         self.assertFalse(cb.local_mcp_tunnel_configured(env={}))
         runners.write_text(json.dumps({"m": {"code": 'LOCAL_MCP_IP = "<YOUR_TAILSCALE_IP>"\n'}}), encoding="utf-8")
         self.assertFalse(cb.local_mcp_tunnel_configured(env={}))
@@ -1574,6 +1575,142 @@ class MacosBridgePathTests(unittest.TestCase):
             self.assertEqual(found, str(helper))
         finally:
             cb.sys.platform = saved
+
+
+from unittest import mock
+
+
+class AssignRetryTests(unittest.TestCase):
+    """GPU allocation retries: configurable count/interval, skips non-retryable auth/412 errors."""
+
+    def _ok_resp(self):
+        proxy = types.SimpleNamespace(token="tok", url="https://rt.invalid", expires_at=lambda: None)
+        return types.SimpleNamespace(endpoint="vm-ok", runtime_proxy_info=proxy)
+
+    def test_retries_until_success_and_logs_progress(self) -> None:
+        calls = []
+        sleeps = []
+
+        def assign(*args, **kwargs):
+            calls.append(1)
+            if len(calls) < 3:
+                raise RuntimeError("No GPU backend available")
+            return self._ok_resp()
+
+        fake_state = types.SimpleNamespace(
+            client=types.SimpleNamespace(assign=assign),
+            store=types.SimpleNamespace(add=lambda s: None),
+        )
+        out = io.StringIO()
+        with mock.patch.object(cb, "state", fake_state), \
+             mock.patch.object(cb, "ledger_poll", lambda: None), \
+             mock.patch.object(cb, "_sleep_interruptible", lambda s: sleeps.append(s)), \
+             contextlib.redirect_stdout(out):
+            sess = cb._allocate_fresh_session("easycolab", "G4", retry_attempts=5, retry_interval=12)
+
+        self.assertEqual(sess.endpoint, "vm-ok")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sleeps, [12, 12])
+        self.assertIn("第 2/5 次", out.getvalue())
+        self.assertIn("第 3/5 次", out.getvalue())
+
+    def test_exhausts_retry_attempts_and_raises_summary(self) -> None:
+        calls = []
+
+        def assign(*args, **kwargs):
+            calls.append(1)
+            raise RuntimeError("No GPU backend available")
+
+        fake_state = types.SimpleNamespace(
+            client=types.SimpleNamespace(assign=assign),
+            store=types.SimpleNamespace(add=lambda s: None),
+        )
+        with mock.patch.object(cb, "state", fake_state), \
+             mock.patch.object(cb, "ledger_poll", lambda: None), \
+             mock.patch.object(cb, "_sleep_interruptible", lambda s: None), \
+             contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError) as ctx:
+                cb._allocate_fresh_session("easycolab", "L4", retry_attempts=3, retry_interval=5)
+
+        self.assertEqual(len(calls), 3)
+        self.assertIn("3 次", str(ctx.exception))
+
+    def test_does_not_retry_on_401_or_412(self) -> None:
+        for status in (401, 412):
+            calls = []
+
+            def assign(*args, **kwargs):
+                calls.append(1)
+                err = RuntimeError(f"HTTP {status}")
+                err.response = types.SimpleNamespace(status_code=status)
+                raise err
+
+            fake_state = types.SimpleNamespace(
+                client=types.SimpleNamespace(assign=assign),
+                store=types.SimpleNamespace(add=lambda s: None),
+            )
+            with mock.patch.object(cb, "state", fake_state), \
+                 mock.patch.object(cb, "ledger_poll", lambda: None), \
+                 mock.patch.object(cb, "_sleep_interruptible", lambda s: None), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(RuntimeError):
+                    cb._allocate_fresh_session("easycolab", "G4", retry_attempts=5, retry_interval=5)
+            self.assertEqual(len(calls), 1, f"status {status} must not be retried")
+
+    def test_unlimited_mode_retries_past_default(self) -> None:
+        calls = []
+
+        def assign(*args, **kwargs):
+            calls.append(1)
+            if len(calls) < 4:
+                raise RuntimeError("capacity busy")
+            return self._ok_resp()
+
+        fake_state = types.SimpleNamespace(
+            client=types.SimpleNamespace(assign=assign),
+            store=types.SimpleNamespace(add=lambda s: None),
+        )
+        with mock.patch.object(cb, "state", fake_state), \
+             mock.patch.object(cb, "ledger_poll", lambda: None), \
+             mock.patch.object(cb, "_sleep_interruptible", lambda s: None), \
+             contextlib.redirect_stdout(io.StringIO()):
+            sess = cb._allocate_fresh_session("easycolab", "G4", retry_attempts=0, retry_interval=3)
+        self.assertEqual(sess.endpoint, "vm-ok")
+        self.assertEqual(len(calls), 4)
+
+
+class CloudflareBridgeTests(unittest.TestCase):
+    """Bridge loads/uploads per-user cloudflare_tunnel.json and disables auto MCP when Tailscale is off."""
+
+    def test_upload_cloudflare_config_uses_temp_file_and_cleans_up(self) -> None:
+        uploaded = []
+
+        class FakeContents:
+            def upload(self, local_path, remote_path):
+                with open(local_path, "r", encoding="utf-8") as f:
+                    uploaded.append((remote_path, json.load(f), local_path))
+
+        cfg = {
+            "enabled": True,
+            "token": "cf-tok-unit-test",
+            "public_url": "https://llm.example.com",
+            "disable_tailscale": True,
+            "api_key": "sk-colab-unit",
+        }
+        cb._upload_cloudflare_config(FakeContents(), cfg)
+        self.assertEqual(len(uploaded), 1)
+        remote, body, tmp_path = uploaded[0]
+        self.assertEqual(remote, cb.CLOUDFLARE_CONFIG_REMOTE)
+        self.assertEqual(body["token"], "cf-tok-unit-test")
+        self.assertFalse(os.path.exists(tmp_path), "temp file must be removed after upload")
+
+    def test_local_mcp_auto_disabled_when_cloudflare_disables_tailscale(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cf_path = os.path.join(td, "cloudflare_tunnel.json")
+            with open(cf_path, "w", encoding="utf-8") as f:
+                json.dump({"enabled": True, "token": "t", "disable_tailscale": True}, f)
+            with mock.patch.object(cb, "cloudflare_config_path", return_value=cf_path):
+                self.assertFalse(cb.local_mcp_tunnel_configured(env={}))
 
 
 if __name__ == "__main__":

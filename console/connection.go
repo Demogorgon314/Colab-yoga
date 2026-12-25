@@ -27,6 +27,27 @@ func (g gpuChoice) label() string {
 
 var idleChoices = []int{15, 30, 60, 0}
 
+var wakeRetryAttemptChoices = []struct {
+	val   int
+	label string
+}{
+	{1, "不重试"},
+	{5, "5 次"},
+	{10, "10 次"},
+	{30, "30 次"},
+	{0, "持续重试"},
+}
+
+var wakeRetryIntervalChoices = []struct {
+	val   int
+	label string
+}{
+	{5, "5 秒"},
+	{15, "15 秒"},
+	{30, "30 秒"},
+	{60, "60 秒"},
+}
+
 // connectionPage is what is set up now and then: the runtime, where its server is, when
 // it is released, and the addresses of the ways in. The steps of a session (wake, load,
 // chat, release) are in the top bar and the account at the foot of the left rail.
@@ -69,6 +90,34 @@ func (a *App) runtimeCard(c *ui.Context, p Palette) ui.Element {
 		ui.Text(c, gpuChoices[idx].label()).FontSize(13).TextColor(p.Text2)
 		ui.Text(c, "参考费率会随账号、规格和时间变化，以运行后的算力账单为准；可用显存略低于标称容量。").
 			FontSize(12).TextColor(p.Text3)
+		ui.Text(c, "无空闲 GPU 时自动重试").FontSize(12).TextColor(p.Text3)
+		attIdx := 2 // default 10 次
+		attLabels := make([]string, len(wakeRetryAttemptChoices))
+		for i, ch := range wakeRetryAttemptChoices {
+			attLabels[i] = ch.label
+			if ch.val == a.wakeRetryAttempts {
+				attIdx = i
+			}
+		}
+		if ui.Segmented(c.Key("wake-retry-attempts"), &attIdx, attLabels...).Label("无卡重试次数").Changed() {
+			a.setWakeRetry(wakeRetryAttemptChoices[attIdx].val, a.wakeRetryInterval)
+		}
+		if a.wakeRetryAttempts != 1 {
+			intIdx := 1 // default 15 秒
+			intLabels := make([]string, len(wakeRetryIntervalChoices))
+			for i, ch := range wakeRetryIntervalChoices {
+				intLabels[i] = ch.label
+				if ch.val == a.wakeRetryInterval {
+					intIdx = i
+				}
+			}
+			ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
+				ui.Text(c, "重试间隔").FontSize(12).TextColor(p.Text3)
+				if ui.Segmented(c.Key("wake-retry-interval"), &intIdx, intLabels...).Label("重试间隔").Changed() {
+					a.setWakeRetry(a.wakeRetryAttempts, wakeRetryIntervalChoices[intIdx].val)
+				}
+			})
+		}
 		ui.Row(c).Gap(8).Wrap().Children(func() {
 			label := "唤醒实例并部署"
 			if a.waking {
@@ -85,6 +134,10 @@ func (a *App) runtimeCard(c *ui.Context, p Palette) ui.Element {
 				wake.Tooltip("已有实例时复用同一台机器，只重启服务端；:8081 上的模型不受影响")
 			}
 			act(wake, p, off, a.wake)
+			if a.waking {
+				outlineButton(c.Key("cancel-wake-page"), p, "取消唤醒").
+					Tooltip("立即停止本次申请或重试").OnClick(a.cancelWake)
+			}
 		})
 	})
 }
@@ -149,12 +202,88 @@ func (a *App) idleCard(c *ui.Context, p Palette) {
 }
 
 func (a *App) urlsCard(c *ui.Context, p Palette) {
-	card(c, p, 4, "接入地址", "网页对话与 API 走 Tailscale Service；MCP 桥在本机", nil, func() {
+	sub := "网页对话与 API 走 Tailscale Service；MCP 桥在本机"
+	if a.accessMode == "cloudflare" {
+		sub = "通过 Cloudflare Named Tunnel 暴露公网 HTTPS，客户端免装 Tailscale"
+	}
+	card(c, p, 4, "接入地址", sub, nil, func() {
+		modeIdx := 0
+		if a.accessMode == "cloudflare" {
+			modeIdx = 1
+		}
+		if ui.Segmented(c.Key("access-mode"), &modeIdx, "Tailscale", "Cloudflare Tunnel").Label("接入方式").Changed() {
+			if modeIdx == 1 {
+				a.setAccessMode("cloudflare")
+			} else {
+				a.setAccessMode("tailscale")
+			}
+		}
 		field := func(label, key, hint string, v *string) {
 			ui.Column(c).Gap(6).Children(func() {
 				ui.Text(c, label).FontSize(12).TextColor(p.Text3)
 				ui.TextInput(c.Key(key), v).Placeholder(hint).Font(fontMono).FontSize(13).Label(label)
 			})
+		}
+		if a.accessMode == "cloudflare" {
+			field("Cloudflare 公网地址", "cf-url", "https://llm.example.com（在 Cloudflare Zero Trust 指向 http://127.0.0.1:8081）", &a.cfURL)
+			tokHint := "粘贴 Cloudflare Zero Trust 生成的 Tunnel Token（仅保存在本机 0600 文件）"
+			if a.cfTokenSet {
+				tokHint = "已配置 Tunnel Token（留空保留原值，粘贴新值可覆盖）"
+			}
+			field("Tunnel Token", "cf-token", tokHint, &a.cfTokenDraft)
+			keyHint := "强烈建议开启：公网访问时的 Bearer API Key（可点下方「生成 Key」）"
+			if a.cfAPIKeySet {
+				keyHint = "已配置 API Key（留空保留原值，粘贴新值可覆盖）"
+			}
+			field("公网 API Key", "cf-apikey", keyHint, &a.cfAPIKeyDraft)
+			tsModeIdx := 0
+			if !a.cfDisableTailscale {
+				tsModeIdx = 1
+			}
+			ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
+				ui.Text(c, "Tailscale").FontSize(12).TextColor(p.Text3)
+				if ui.Segmented(c.Key("cf-ts-mode"), &tsModeIdx, "仅用 Cloudflare（跳过 Tailscale）", "与 Tailscale 并存").Label("Tailscale 模式").Changed() {
+					a.cfDisableTailscale = tsModeIdx == 0
+				}
+			})
+			if a.connected && a.status != nil && a.status.Cloudflare != nil {
+				cf := a.status.Cloudflare
+				col, txt := p.Muted, "云端未启用 Cloudflare Tunnel"
+				switch {
+				case cf.Error != "":
+					col, txt = p.Danger, "云端异常："+cf.Error
+				case cf.Running:
+					col, txt = p.Success, fmt.Sprintf("云端 cloudflared 运行中 (PID %d)", cf.PID)
+					if cf.LLMAuthActive != nil && !*cf.LLMAuthActive {
+						col, txt = p.Warning, txt+" · 当前运行中的模型未开启 API Key，请重新加载模型"
+					}
+				case cf.Enabled && !cf.Configured:
+					col, txt = p.Warning, "已开启但缺少 Tunnel Token"
+				case cf.Enabled:
+					col, txt = p.Warning, "云端 cloudflared 启动中或未运行"
+				}
+				ui.Row(c).Gap(8).Children(func() {
+					statusDot(c, col, 7, a.cfSaving)
+					ui.Text(c, txt).FontSize(13).TextColor(p.Text2)
+				})
+			}
+			ui.Row(c).Gap(8).Wrap().Children(func() {
+				saveLabel := "保存并应用"
+				if a.cfSaving {
+					saveLabel = "应用中…"
+				}
+				off := ""
+				if a.cfSaving {
+					off = "正在下发配置"
+				}
+				act(outlineButton(c.Key("save-cf"), p, saveLabel), p, off, a.saveCloudflareSettings)
+				outlineButton(c.Key("gen-cf-key"), p, "生成 API Key").
+					Tooltip("生成高强度随机 API Key 并复制到剪贴板").OnClick(a.generateCloudflareAPIKey)
+				if a.cfAPIKeySet {
+					outlineButton(c.Key("copy-cf-key"), p, "复制 API Key").OnClick(a.copyCloudflareAPIKey)
+				}
+			})
+			return
 		}
 		field("Tailscale Service 地址", "ts", "http://qwen.<tailnet>.ts.net:443", &a.tsURL)
 		field("本机 MCP 桥", "mcp", "http://127.0.0.1:3426", &a.mcpURL)

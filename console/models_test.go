@@ -353,3 +353,260 @@ func TestBridgeTokenPathIsPerUserNotInTheRepo(t *testing.T) {
 		t.Errorf("token path: %q", p.Token)
 	}
 }
+
+func TestVRAMFilteringInPickerAndRail(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "colab_kernel_runners.json")
+	raw := `{
+		"big-96g":{"slug":"big-96g","alias":"Big-96G","name":"Big Model (G4)","min_vram_mib":85000,"files":[{"size":62000000000}],"code":""},
+		"small-24g":{"slug":"small-24g","alias":"Small-24G","name":"Small Model (L4)","min_vram_mib":21500,"files":[{"size":32000000000}],"code":""}
+	}`
+	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runners, err := readRunners(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := catalogFrom(runners)
+	if len(cat) != 2 || cat[0].MinVRAMGB < 82 || cat[1].MinVRAMGB < 20 || cat[1].MinVRAMGB > 22 {
+		t.Fatalf("unexpected MinVRAMGB: %+v", cat)
+	}
+	if reason := modelVRAMShortage(&cat[0], 22.5); reason == "" {
+		t.Error("85000 MiB model must report shortage on 22.5 GB L4")
+	}
+	if reason := modelVRAMShortage(&cat[1], 22.5); reason != "" {
+		t.Errorf("21500 MiB model must fit 22.5 GB L4, got %q", reason)
+	}
+	if reason := modelVRAMShortage(&cat[0], 95.6); reason != "" {
+		t.Errorf("85000 MiB model must fit 95.6 GB G4, got %q", reason)
+	}
+
+	a := fakeApp(t)
+	stateNoModel(a)
+	a.catalog = cat
+	a.status.GPUName = "NVIDIA L4"
+	a.status.VRAMTotal = 22.5
+	a.lastModel = "big-96g" // last model does not fit L4
+
+	if got := a.defaultPick(); got != "small-24g" {
+		t.Fatalf("defaultPick on L4 must skip G4-only lastModel: got %q", got)
+	}
+
+	tt := ui.NewTesterWith(a.view, 1024, 640, ui.TesterOptions{Dark: true})
+	tt.Advance(2 * time.Second)
+	if err := tt.Click("加载模型"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !hasTextPart(tt, "显存不足") {
+		t.Errorf("oversized model should be marked 显存不足; texts %q", tt.Texts())
+	}
+	// Choosing the oversized model disables confirmation.
+	if err := tt.Click("选择 Big Model (G4)"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("加载上次使用"); err != nil {
+		t.Fatal(err)
+	}
+	if a.switching != "" {
+		t.Errorf("oversized model must not start loading: switching=%q", a.switching)
+	}
+	// Choosing the fitting L4 model loads cleanly.
+	if err := tt.Click("选择 Small Model (L4)"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("加载所选"); err != nil {
+		t.Fatal(err)
+	}
+	if a.switching != "small-24g" {
+		t.Errorf("fitting L4 model should start loading: switching=%q", a.switching)
+	}
+}
+
+func TestWakeRetrySettingsAndCancel(t *testing.T) {
+	a := fakeApp(t)
+	if a.wakeRetryAttempts != 10 || a.wakeRetryInterval != 15 {
+		t.Fatalf("unexpected defaults: attempts=%d interval=%d", a.wakeRetryAttempts, a.wakeRetryInterval)
+	}
+	a.setWakeRetry(0, 30)
+	if a.wakeRetryAttempts != 0 || a.wakeRetryInterval != 30 {
+		t.Fatalf("setWakeRetry failed: %d %d", a.wakeRetryAttempts, a.wakeRetryInterval)
+	}
+	if got := wakeStageOf("⏳ 申请 L4 暂未成功，30 秒后进行第 2 次重试..."); got != 0 {
+		t.Errorf("retry line must stay at stage 0, got %d", got)
+	}
+
+	stateWaking(a)
+	canceled := false
+	a.wakeCancel = func() { canceled = true }
+	tt := ui.NewTesterWith(a.view, 1024, 640, ui.TesterOptions{Dark: true})
+	tt.Advance(2 * time.Second)
+	tt.Frame()
+	if err := tt.Click("取消唤醒"); err != nil {
+		t.Fatal(err)
+	}
+	if !canceled || a.waking || a.wakeErr != "" {
+		t.Errorf("cancelWake must stop waking cleanly: canceled=%v waking=%v err=%q", canceled, a.waking, a.wakeErr)
+	}
+}
+
+func TestRunnerAPIKeyCopyNeverExposesSecret(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "colab_kernel_runners.json")
+	const secret = "sk-fixture-test-key-987654"
+	raw := `{"m1":{"slug":"m1","alias":"M1-Alias","name":"M1","files":[{"size":1000000000}],"code":"SERVICE_FQDN = 'm1.example.ts.net'\nKEY = '` + secret + `'\n"}}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runners, err := readRunners(path)
+	if err != nil || len(runners) != 1 || !runners[0].HasAPIKey {
+		t.Fatalf("expected HasAPIKey=true, got err=%v runners=%+v", err, runners)
+	}
+	if got := readRunnerAPIKey(path, "m1"); got != secret {
+		t.Fatalf("readRunnerAPIKey: got %q", got)
+	}
+
+	a := fakeApp(t)
+	a.paths.Runners = []string{path}
+	a.catalog = catalogFrom(runners)
+	tt := ui.NewTesterWith(a.view, 1440, 1200, ui.TesterOptions{Dark: true})
+	tt.Advance(2 * time.Second)
+	tt.Frame()
+	if hasTextPart(tt, secret) {
+		t.Fatal("API key must never appear in plaintext in the UI")
+	}
+	if !hasTextPart(tt, "复制 API Key") {
+		t.Fatalf("access card must offer 复制 API Key; texts %q", tt.Texts())
+	}
+	a.copyAPIKey("m1")
+	if a.clip != secret {
+		t.Errorf("copyAPIKey did not copy secret to clipboard: %q", a.clip)
+	}
+	for _, l := range a.logs {
+		if strings.Contains(l, secret) {
+			t.Errorf("API key must never be logged: %q", l)
+		}
+	}
+}
+
+func TestCloudflareConfigNeverExposesSecretsAndProbesWithAuth(t *testing.T) {
+	dir := t.TempDir()
+	cfPath := filepath.Join(dir, "cloudflare_tunnel.json")
+	tokSecret := "ey-cf-tunnel-secret-never-render"
+	keySecret := "sk-colab-secret-never-render"
+
+	var sawAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/v1/models":
+			sawAuth = r.Header.Get("Authorization")
+			if sawAuth != "Bearer "+keySecret {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":[{"id":"CF-Model","meta":{"n_ctx":131072}}]}`))
+		case "/slots":
+			if r.Header.Get("Authorization") != "Bearer "+keySecret {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`[{"is_processing":false}]`))
+		}
+	}))
+	defer srv.Close()
+
+	a := fakeApp(t)
+	a.paths.Cloudflare = cfPath
+	a.accessMode = "cloudflare"
+	a.cfURL = srv.URL + "/v1/"
+	a.cfTokenDraft = tokSecret
+	a.cfAPIKeyDraft = keySecret
+	a.cfDisableTailscale = true
+	a.saveCloudflareSettings()
+
+	if a.cfTokenDraft != "" || a.cfAPIKeyDraft != "" {
+		t.Fatalf("drafts must be cleared right after save")
+	}
+	if !a.cfTokenSet || !a.cfAPIKeySet {
+		t.Fatalf("expected cfTokenSet and cfAPIKeySet to be true")
+	}
+	if a.activeAccessURL() != srv.URL {
+		t.Fatalf("normalized activeAccessURL = %q, want %q", a.activeAccessURL(), srv.URL)
+	}
+	// Secrets must NOT land in settings.json.
+	if b, err := os.ReadFile(a.paths.Settings); err == nil {
+		if strings.Contains(string(b), tokSecret) || strings.Contains(string(b), keySecret) {
+			t.Fatalf("Cloudflare secrets must never be written to settings.json")
+		}
+	}
+
+	probe := probeLlamaAuth(a.activeAccessURL(), a.activeProbeAPIKey())
+	if !probe.OK || probe.Alias != "CF-Model" || probe.NCtx != 131072 {
+		t.Fatalf("probeLlama with Bearer auth failed: %+v (auth=%q)", probe, sawAuth)
+	}
+
+	// Render both Connection and Dashboard pages: secrets must never appear in UI or logs.
+	a.page = "connection"
+	tt := ui.NewTesterWith(a.view, 1440, 1200, ui.TesterOptions{Dark: true})
+	tt.Advance(2 * time.Second)
+	tt.Frame()
+	if hasTextPart(tt, tokSecret) || hasTextPart(tt, keySecret) {
+		t.Fatal("Cloudflare secrets must never appear in Connection UI")
+	}
+	a.page = "dashboard"
+	tt.Frame()
+	if hasTextPart(tt, tokSecret) || hasTextPart(tt, keySecret) {
+		t.Fatal("Cloudflare secrets must never appear in Dashboard UI")
+	}
+	a.copyAPIKey("")
+	if a.clip != keySecret {
+		t.Fatalf("copyAPIKey in cloudflare mode copied %q, want keySecret", a.clip)
+	}
+	for _, l := range a.logs {
+		if strings.Contains(l, tokSecret) || strings.Contains(l, keySecret) {
+			t.Errorf("Cloudflare secret leaked into log: %q", l)
+		}
+	}
+}
+
+func TestLiveThroughputAndConcurrencyRenderOnDashboard(t *testing.T) {
+	a := fakeApp(t)
+	a.applyStatus(&Status{
+		ServerVersion: "1.4.0",
+		GPUName:       "RTX PRO 6000",
+		VRAMUsed:      90,
+		VRAMTotal:     96,
+		RAMUsed:       40,
+		RAMTotal:      176,
+		DiskUsed:      80,
+		DiskTotal:     200,
+		LLM: &LLMServer{
+			Online:        true,
+			Alias:         "Qwen4-35B-A3B",
+			ModelID:       "m1",
+			SlotsTotal:    2,
+			SlotsBusy:     2,
+			NCtx:          1048576,
+			DecodeTPS:     248.6,
+			LastDecodeTPS: 248.6,
+			Phase:         "generating",
+			Speculative:   true,
+			CtxUsedTokens: 32500,
+			CacheHitPct:   99.5,
+		},
+	})
+	a.page = "dashboard"
+	tt := ui.NewTesterWith(a.view, 1440, 1200, ui.TesterOptions{Dark: true})
+	tt.Advance(2 * time.Second)
+	tt.Frame()
+	for _, want := range []string{"248.6 tok/s", "2 / 2 忙", "并行 2 路", "MTP 加速", "2 路并行", "32.5K", "99.5%", "推理速度"} {
+		if !hasTextPart(tt, want) {
+			t.Errorf("dashboard missing %q; got %q", want, tt.Texts())
+		}
+	}
+}

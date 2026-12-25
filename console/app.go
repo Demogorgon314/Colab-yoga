@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,8 +38,16 @@ type App struct {
 	server *Server
 	bridge *Bridge
 
-	// persisted (settings.json)
+	// persisted (settings.json + 0600 cloudflare_tunnel.json)
 	serverURL, tsURL, mcpURL, mcpRoot string
+	accessMode                        string // "tailscale" | "cloudflare"
+	cfURL                             string
+	cfDisableTailscale                bool
+	cfTokenSet                        bool
+	cfAPIKeySet                       bool
+	cfTokenDraft                      string // write-only input; cleared right after save, never logged
+	cfAPIKeyDraft                     string // write-only input; cleared right after save, never logged
+	cfSaving                          bool
 	catalog                           []Model // from colab_kernel_runners.json
 	catalogSig                        runnersSig
 	gpu                               string
@@ -60,6 +70,7 @@ type App struct {
 	accessEpoch       uint64
 	keeper            Keeper
 	hist              [3][]float64
+	tpsHist           []float64
 	histAt            time.Time // when the last samples came, for the charts to slide them in
 	logs              []string
 	serverLog         []string
@@ -69,6 +80,10 @@ type App struct {
 	mcpStarting       bool      // a manual start of the local MCP is in flight
 	mcpStartErr       string    // why the last manual start failed; cleared by the next start or a success
 	wakeAt            time.Time // when the wake in flight began
+	wakeCancel        context.CancelFunc
+	wakeCanceled      bool
+	wakeRetryAttempts int       // GPU assign retries (0 = unlimited, 1 = no retry)
+	wakeRetryInterval int       // seconds between GPU assign retries
 	redeploying       bool      // the wake in flight reuses a runtime that was already assigned
 	wakeStage         int       // index into wakeStages
 	wakeLine          string    // the bridge's latest line, as the card shows it
@@ -117,6 +132,18 @@ func newApp(p Paths) *App {
 	m := a.set.Load()
 	a.serverURL = str(m, "colabServerURL", "")
 	a.tsURL = str(m, "accessTailscaleURL", "")
+	a.accessMode = str(m, "accessMode", "tailscale")
+	if a.accessMode != "cloudflare" {
+		a.accessMode = "tailscale"
+	}
+	cfCfg := readCloudflareConfig(p.Cloudflare)
+	a.cfURL = str(m, "accessCloudflareURL", cfCfg.PublicURL)
+	a.cfDisableTailscale = cfCfg.DisableTailscale
+	a.cfTokenSet = cfCfg.Token != ""
+	a.cfAPIKeySet = cfCfg.APIKey != ""
+	if cfCfg.Enabled && m["accessMode"] == nil {
+		a.accessMode = "cloudflare"
+	}
 	a.reloadCatalog() // also fills an empty access address from the runners
 	a.mcpURL = str(m, "accessMcpURL", "http://127.0.0.1:3426")
 	a.mcpRoot = str(m, "accessMcpRoot", "")
@@ -124,6 +151,14 @@ func newApp(p Paths) *App {
 		a.mcpRoot = defaultMcpRoot(homeDir())
 	}
 	a.gpu = str(m, "wakeGPUChoiceV2", "G4")
+	a.wakeRetryAttempts = int(num(m, "wakeRetryAttempts", 10))
+	if a.wakeRetryAttempts < 0 {
+		a.wakeRetryAttempts = 10
+	}
+	a.wakeRetryInterval = int(num(m, "wakeRetryInterval", 15))
+	if a.wakeRetryInterval < 3 {
+		a.wakeRetryInterval = 15
+	}
 	a.idleMin = int(num(m, "idleTimeoutMinutes", 30))
 	a.themeName = str(m, "consoleTheme", "dark")
 	a.ctxK = int(num(m, "contextLengthK", 256))
@@ -324,6 +359,14 @@ func (a *App) applyStatus(st *Status) {
 	push(0, st.VRAMUsed, st.VRAMTotal)
 	push(1, st.RAMUsed, st.RAMTotal)
 	push(2, st.DiskUsed, st.DiskTotal)
+	var tps float64
+	if st.LLM != nil && st.LLM.Online && st.LLM.DecodeTPS > 0 {
+		tps = st.LLM.DecodeTPS
+	}
+	a.tpsHist = append(a.tpsHist, tps)
+	if len(a.tpsHist) > histLen {
+		a.tpsHist = a.tpsHist[len(a.tpsHist)-histLen:]
+	}
 	if len(st.Console) > 0 {
 		a.serverLog = st.Console
 	}
@@ -511,12 +554,16 @@ func parseAccount(m map[string]any) (Account, string) {
 }
 
 func (a *App) refreshAccess() {
-	var ts, mcp string
+	var accessURL, mcp, apiKey string
 	var epoch uint64
 	done := make(chan struct{})
-	a.apply(func() { ts, mcp, epoch = a.tsURL, a.mcpURL, a.accessEpoch; close(done) })
+	a.apply(func() {
+		accessURL, mcp, epoch = a.activeAccessURL(), a.mcpURL, a.accessEpoch
+		apiKey = a.activeProbeAPIKey()
+		close(done)
+	})
 	<-done
-	acc := probeAccess(ts, mcp)
+	acc := probeAccess(accessURL, mcp, apiKey)
 	a.apply(func() { a.applyAccess(epoch, acc) })
 }
 
@@ -677,7 +724,24 @@ func (a *App) touch() {
 	})
 }
 
-func (a *App) openWeb() { a.openURL(a.tsURL) }
+func (a *App) activeAccessURL() string {
+	if a.accessMode == "cloudflare" {
+		return normalizeAccessURL(a.cfURL)
+	}
+	return normalizeAccessURL(a.tsURL)
+}
+
+func (a *App) activeProbeAPIKey() string {
+	if a.accessMode == "cloudflare" {
+		if k := readCloudflareConfig(a.paths.Cloudflare).APIKey; k != "" {
+			return k
+		}
+	}
+	curID, _, _ := a.servedModel()
+	return readRunnerAPIKey(a.paths.runnersFile(), curID)
+}
+
+func (a *App) openWeb() { a.openURL(a.activeAccessURL()) }
 
 func (a *App) openFolder(path string) { a.openURL(path) }
 
@@ -819,17 +883,24 @@ func (a *App) wake() {
 	if a.waking {
 		return
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	a.waking = true
+	a.wakeCancel, a.wakeCanceled = cancel, false
 	a.wakeAt, a.wakeStage, a.wakeLine, a.wakeErr = a.now(), 0, "", ""
 	a.redeploying = a.acct.Active > 0
 	gpu := a.gpu
+	attempts, interval := a.wakeRetryAttempts, a.wakeRetryInterval
 	a.logf("开始唤醒 Colab %s 实例并部署服务端…", gpu)
 	a.once("wake", func() {
+		defer cancel()
 		// A failed wake exits non-zero after printing WAKE_ERROR; the exit status then only
 		// repeats what the user was already told.
 		reported := false
-		err := a.bridge.Stream(func(line string) {
+		err := a.bridge.StreamContext(ctx, func(line string) {
 			a.apply(func() {
+				if a.wakeCanceled {
+					return
+				}
 				switch {
 				case strings.HasPrefix(line, "WAKE_URL:"):
 					a.setServerURL(strings.TrimSpace(strings.TrimPrefix(line, "WAKE_URL:")), false)
@@ -848,24 +919,62 @@ func (a *App) wake() {
 					}
 				}
 			})
-		}, "wake", "--gpu", gpu)
+		}, "wake", "--gpu", gpu,
+			"--retry-attempts", strconv.Itoa(attempts),
+			"--retry-interval", strconv.Itoa(interval))
 		// Connect before the wake is called done, so the window goes from the wake's last
 		// stage to the connected server without showing "no instance" in between.
 		var url string
+		var canceled bool
 		read := make(chan struct{})
-		a.apply(func() { url = a.serverURL; close(read) })
+		a.apply(func() { url, canceled = a.serverURL, a.wakeCanceled; close(read) })
 		<-read
-		if err == nil && url != "" {
+		if err == nil && !canceled && url != "" {
 			a.pollStatus(url)
 		}
 		a.apply(func() {
 			a.waking = false
+			a.wakeCancel = nil
+			if canceled || errors.Is(err, context.Canceled) {
+				a.wakeErr = ""
+				return
+			}
 			if err != nil && !reported {
 				a.wakeErr = err.Error()
 				a.notify("唤醒失败", a.wakeErr)
 			}
 		})
 		a.refreshAccount()
+	})
+}
+
+func (a *App) cancelWake() {
+	if !a.waking {
+		return
+	}
+	a.wakeCanceled = true
+	if a.wakeCancel != nil {
+		a.wakeCancel()
+		a.wakeCancel = nil
+	}
+	a.waking = false
+	a.wakeErr = ""
+	a.wakeLine = ""
+	a.flash("已取消唤醒")
+}
+
+func (a *App) setWakeRetry(attempts, interval int) {
+	if attempts < 0 {
+		attempts = 0
+	}
+	if interval < 3 {
+		interval = 3
+	}
+	a.wakeRetryAttempts = attempts
+	a.wakeRetryInterval = interval
+	_ = a.set.Set(map[string]any{
+		"wakeRetryAttempts": attempts,
+		"wakeRetryInterval": interval,
 	})
 }
 
@@ -879,10 +988,149 @@ func (a *App) setTheme(name string) {
 	_ = a.set.Set(map[string]any{"consoleTheme": name})
 }
 
-func (a *App) saveAccessURLs() {
-	a.tsURL = strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(a.tsURL), "/"), "/v1")
-	_ = a.set.Set(map[string]any{"accessTailscaleURL": a.tsURL, "accessMcpURL": a.mcpURL, "accessMcpRoot": a.mcpRoot})
+func (a *App) setAccessMode(mode string) {
+	if mode != "cloudflare" {
+		mode = "tailscale"
+	}
+	if a.accessMode == mode {
+		return
+	}
+	a.accessMode = mode
+	_ = a.set.Set(map[string]any{"accessMode": mode})
+	a.accessEpoch++
 	a.once("access", a.refreshAccess)
+}
+
+func (a *App) saveAccessURLs() {
+	a.tsURL = normalizeAccessURL(a.tsURL)
+	_ = a.set.Set(map[string]any{
+		"accessMode":         "tailscale",
+		"accessTailscaleURL": a.tsURL,
+		"accessMcpURL":       a.mcpURL,
+		"accessMcpRoot":      a.mcpRoot,
+	})
+	a.accessMode = "tailscale"
+	if a.paths.Cloudflare != "" && fileExists(a.paths.Cloudflare) {
+		cur := readCloudflareConfig(a.paths.Cloudflare)
+		if cur.Enabled {
+			cur.Enabled = false
+			_ = writeCloudflareConfig(a.paths.Cloudflare, cur)
+			if a.connected && a.serverURL != "" {
+				a.pushCloudflareConfig(cur)
+			}
+		}
+	}
+	a.accessEpoch++
+	a.once("access", a.refreshAccess)
+}
+
+func (a *App) saveCloudflareSettings() {
+	a.cfURL = normalizeAccessURL(a.cfURL)
+	cur := readCloudflareConfig(a.paths.Cloudflare)
+	cur.Enabled = true
+	cur.PublicURL = a.cfURL
+	cur.DisableTailscale = a.cfDisableTailscale
+	if tok := strings.TrimSpace(a.cfTokenDraft); tok != "" {
+		cur.Token = tok
+	}
+	if key := strings.TrimSpace(a.cfAPIKeyDraft); key != "" {
+		cur.APIKey = key
+	}
+	a.cfTokenDraft = ""
+	a.cfAPIKeyDraft = ""
+	if err := writeCloudflareConfig(a.paths.Cloudflare, cur); err != nil {
+		a.flash("保存 Cloudflare 配置失败：" + shortErr(err))
+		return
+	}
+	a.cfTokenSet = cur.Token != ""
+	a.cfAPIKeySet = cur.APIKey != ""
+	a.accessMode = "cloudflare"
+	_ = a.set.Set(map[string]any{
+		"accessMode":          "cloudflare",
+		"accessCloudflareURL": a.cfURL,
+	})
+	if a.connected && a.serverURL != "" {
+		a.pushCloudflareConfig(cur)
+		a.flash("已保存并正在下发 Cloudflare 配置到云端…")
+	} else if !a.cfTokenSet {
+		a.flash("已保存公网地址；请填入 Tunnel Token 后再唤醒实例")
+	} else {
+		a.flash("已保存 Cloudflare 配置（下次唤醒实例自动生效）")
+	}
+	a.accessEpoch++
+	a.once("access", a.refreshAccess)
+}
+
+func (a *App) generateCloudflareAPIKey() {
+	key := generateAPIKey()
+	if key == "" {
+		a.flash("生成 API Key 失败")
+		return
+	}
+	cur := readCloudflareConfig(a.paths.Cloudflare)
+	cur.APIKey = key
+	cur.PublicURL = normalizeAccessURL(a.cfURL)
+	cur.DisableTailscale = a.cfDisableTailscale
+	if err := writeCloudflareConfig(a.paths.Cloudflare, cur); err != nil {
+		a.flash("保存 API Key 失败：" + shortErr(err))
+		return
+	}
+	a.cfAPIKeyDraft = ""
+	a.cfAPIKeySet = true
+	a.copy(key, "已生成并复制 API Key（重新加载模型后在云端生效）")
+	if a.connected && a.serverURL != "" && cur.Enabled {
+		a.pushCloudflareConfig(cur)
+	}
+}
+
+func (a *App) copyCloudflareAPIKey() {
+	key := readCloudflareConfig(a.paths.Cloudflare).APIKey
+	if key == "" {
+		a.flash("尚未配置 Cloudflare API Key")
+		return
+	}
+	a.copy(key, "已复制 API Key")
+}
+
+func (a *App) pushCloudflareConfig(cfg CloudflareConfig) {
+	url := a.serverURL
+	if url == "" {
+		return
+	}
+	a.cfSaving = true
+	payload := map[string]any{
+		"enabled":           cfg.Enabled,
+		"public_url":        cfg.PublicURL,
+		"disable_tailscale": cfg.DisableTailscale,
+	}
+	if cfg.Token != "" {
+		payload["token"] = cfg.Token
+	}
+	if cfg.APIKey != "" {
+		payload["api_key"] = cfg.APIKey
+	}
+	a.once("cf-config", func() {
+		st, err := a.server.Post(url, "/api/config_cloudflare", payload)
+		a.apply(func() {
+			a.cfSaving = false
+			if err != nil {
+				a.noteAuth(err)
+				a.flash("下发 Cloudflare 配置失败：" + shortErr(err))
+				return
+			}
+			a.applyStatus(st)
+			if cfg.Enabled {
+				if st.Cloudflare != nil && st.Cloudflare.Error != "" {
+					a.flash("云端 Cloudflare 启动失败：" + st.Cloudflare.Error)
+				} else {
+					a.flash("云端 Cloudflare Tunnel 已应用")
+				}
+			} else {
+				a.flash("已关闭云端 Cloudflare Tunnel")
+			}
+		})
+		a.refreshAccess()
+	})
 }
 
 // ─── Derived values for the view ──────────────────────────────────────────────

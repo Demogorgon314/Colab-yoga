@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"regexp"
 	"strings"
@@ -19,24 +20,83 @@ import (
 type Model struct {
 	ID, Name, Alias string
 	SizeGB          float64
+	MinVRAMGB       float64
+	HasAPIKey       bool
 	Tags            []string
 	Note            string
 }
 
 // Runner is what the console reads from one runners entry. The entry's script (`code`,
-// which holds API keys) is only searched for the Tailscale service host, never kept.
+// which holds API keys) is only searched for the Tailscale service host and whether an
+// API key is set; the key itself is never kept in memory.
 type Runner struct {
 	ID, Alias, Title string
 	Name, Note       string
 	Tags             []string
 	SizeBytes        float64
+	MinVRAMMiB       int
+	HasAPIKey        bool
 	FQDN             string
 }
 
 var (
 	serviceFQDNRe = regexp.MustCompile(`SERVICE_FQDN\s*=\s*["']([A-Za-z0-9.-]+\.ts\.net)["']`)
 	anyTsNetRe    = regexp.MustCompile(`\b((?:[a-z0-9-]+\.)+ts\.net)\b`)
+	runnerKeyRe   = regexp.MustCompile(`(?m)^\s*KEY\s*=\s*["']([^"'\r\n]+)["']`)
 )
+
+// apiKeyIn extracts the API key configured in a runner script, returning "" when absent
+// or still a placeholder. Callers must never log or display the returned secret.
+func apiKeyIn(code string) string {
+	m := runnerKeyRe.FindStringSubmatch(code)
+	if m == nil {
+		return ""
+	}
+	v := strings.TrimSpace(m[1])
+	if v == "" || (strings.HasPrefix(v, "<") && strings.HasSuffix(v, ">")) {
+		return ""
+	}
+	return v
+}
+
+// readRunnerAPIKey reads the API key on demand from the runners file for modelID (falling
+// back to the first entry that defines one), without caching the secret in memory.
+func readRunnerAPIKey(path, modelID string) string {
+	if path == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var entries map[string]struct {
+		Slug string `json:"slug"`
+		Code string `json:"code"`
+	}
+	if json.Unmarshal(raw, &entries) != nil {
+		return ""
+	}
+	if modelID != "" {
+		if e, ok := entries[modelID]; ok {
+			if k := apiKeyIn(e.Code); k != "" {
+				return k
+			}
+		}
+		for _, e := range entries {
+			if strings.TrimSpace(e.Slug) == modelID {
+				if k := apiKeyIn(e.Code); k != "" {
+					return k
+				}
+			}
+		}
+	}
+	for _, e := range entries {
+		if k := apiKeyIn(e.Code); k != "" {
+			return k
+		}
+	}
+	return ""
+}
 
 // fqdnIn is the Tailscale Service host in a runner script: SERVICE_FQDN when the script
 // names it, else the first *.ts.net host in the text.
@@ -77,14 +137,15 @@ func readRunners(path string) ([]Runner, error) {
 			return out, err
 		}
 		var e struct {
-			Slug  string   `json:"slug"`
-			Alias string   `json:"alias"`
-			Title string   `json:"title"`
-			Name  string   `json:"name"`
-			Note  string   `json:"note"`
-			Tags  []string `json:"tags"`
-			Code  string   `json:"code"`
-			Files []struct {
+			Slug       string   `json:"slug"`
+			Alias      string   `json:"alias"`
+			Title      string   `json:"title"`
+			Name       string   `json:"name"`
+			Note       string   `json:"note"`
+			Tags       []string `json:"tags"`
+			MinVRAMMiB int      `json:"min_vram_mib"`
+			Code       string   `json:"code"`
+			Files      []struct {
 				Size float64 `json:"size"`
 			} `json:"files"`
 		}
@@ -92,7 +153,8 @@ func readRunners(path string) ([]Runner, error) {
 			continue
 		}
 		r := Runner{ID: strings.TrimSpace(e.Slug), Alias: strings.TrimSpace(e.Alias), Title: e.Title,
-			Name: strings.TrimSpace(e.Name), Note: e.Note, Tags: e.Tags, FQDN: fqdnIn(e.Code)}
+			Name: strings.TrimSpace(e.Name), Note: e.Note, Tags: e.Tags, MinVRAMMiB: e.MinVRAMMiB,
+			HasAPIKey: apiKeyIn(e.Code) != "", FQDN: fqdnIn(e.Code)}
 		if r.ID == "" {
 			r.ID = strings.TrimSpace(key)
 		}
@@ -112,7 +174,11 @@ func readRunners(path string) ([]Runner, error) {
 func catalogFrom(runners []Runner) []Model {
 	var out []Model
 	for _, r := range runners {
-		m := Model{ID: r.ID, Name: r.Name, Alias: r.Alias, SizeGB: r.SizeBytes / 1e9, Tags: r.Tags, Note: r.Note}
+		m := Model{ID: r.ID, Name: r.Name, Alias: r.Alias, SizeGB: r.SizeBytes / 1e9,
+			HasAPIKey: r.HasAPIKey, Tags: r.Tags, Note: r.Note}
+		if r.MinVRAMMiB > 0 {
+			m.MinVRAMGB = float64(r.MinVRAMMiB) / 1024
+		}
 		if m.Name == "" {
 			m.Name = r.Alias
 		}
@@ -122,6 +188,18 @@ func catalogFrom(runners []Runner) []Model {
 		out = append(out, m)
 	}
 	return out
+}
+
+// modelVRAMShortage reports why m cannot load on a GPU with vramTotalGB of VRAM, or "" when
+// it fits (or either value is unknown). A 0.5 GB margin absorbs GiB/GB reporting rounding.
+func modelVRAMShortage(m *Model, vramTotalGB float64) string {
+	if m == nil || m.MinVRAMGB <= 0 || vramTotalGB <= 0 {
+		return ""
+	}
+	if vramTotalGB+0.5 < m.MinVRAMGB {
+		return fmt.Sprintf("当前显存 %.0f GB，需 ≥%.0f GB", vramTotalGB, math.Ceil(m.MinVRAMGB))
+	}
+	return ""
 }
 
 // tailnetURLFrom is the access address the runners publish, from the first runner that

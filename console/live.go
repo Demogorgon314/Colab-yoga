@@ -33,7 +33,7 @@ var wakeWords = []struct {
 }{
 	{2, []string{"上传", "下发控制接口令牌", "安装缺失依赖"}},
 	{1, []string{"等待容器内核", "连接内核", "连通性"}},
-	{0, []string{"检查账号下已有", "申请分配", "重新分配", "释放并切换"}},
+	{0, []string{"检查账号下已有", "申请分配", "尝试申请", "重试", "重新分配", "释放并切换"}},
 }
 
 // wakeStageOf is the stage a bridge log line belongs to, or -1 for a line that marks none.
@@ -193,10 +193,17 @@ func (a *App) signingIn() bool {
 // signInPage is all the window shows until a Google account is bound. Binding is done
 // once and then holds, so it has a page of its own instead of a place in the console.
 func (a *App) signInPage(c *ui.Context, p Palette) {
-	ui.Row(c).Height(60).PaddingX(22).Gap(14).Background(p.Panel).
-		BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-		ui.Text(c, "Colab-yoga").Font(fontSerif).FontSize(22).NoWrap()
-		ui.Spacer(c)
+	tb := c.TitleBar()
+	leftPad := max(float32(20), tb.Left+12)
+	rightPad := max(float32(18), tb.Right+12)
+	barBg := p.Panel
+	if c.Vibrancy() {
+		barBg = p.Panel.Alpha(map[bool]float32{true: 0.78, false: 0.84}[p.Dark])
+	}
+	ui.Row(c).Height(54).Padding(0, rightPad, 0, leftPad).Gap(12).Background(barBg).
+		BorderWidth(0, 0, 1, 0).BorderColor(p.Border).DragWindow().Children(func() {
+		ui.Text(c, "Colab-yoga").Font(fontSerif).FontSize(16).FontWeight(650).NoWrap().DragWindow()
+		ui.Spacer(c).DragWindow()
 		a.themeButton(c, p)
 	})
 	ui.Column(c).Grow(1).Justify(ui.Center).AlignItems(ui.Center).Padding(24).Children(func() {
@@ -209,7 +216,7 @@ func (a *App) signInPage(c *ui.Context, p Palette) {
 				a.signInCode(c, p)
 				return
 			}
-			ui.Text(c, "登录 Google 账号").Font(fontSerif).FontSize(34)
+			ui.Text(c, "登录 Google 账号").Font(fontSerif).FontSize(28).FontWeight(700)
 			ui.Text(c, "用来申请 Colab GPU 和查官方账本的余额。只需要做一次，之后会一直保持登录。").FontSize(14).TextColor(p.Text2)
 			label, off := "用 Google 账号登录", ""
 			if a.authBusy {
@@ -232,7 +239,7 @@ func (a *App) signInPage(c *ui.Context, p Palette) {
 }
 
 func (a *App) signInCode(c *ui.Context, p Palette) {
-	ui.Text(c, "粘贴授权码").Font(fontSerif).FontSize(34)
+	ui.Text(c, "粘贴授权码").Font(fontSerif).FontSize(28).FontWeight(700)
 	ui.Text(c, "在浏览器里完成授权，把页面上显示的授权码粘贴到这里。").FontSize(14).TextColor(p.Text2)
 	ui.Row(c).Gap(8).FillWidth().Margin(6, 0, 0, 0).Children(func() {
 		in := ui.TextInput(c.Key("auth-code"), &a.authCode).Placeholder("授权码").Password().

@@ -27,11 +27,16 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.4.0"
 SERVER_PORT = 7860
 RUNNERS_FILE = "/content/colab_kernel_runners.json"
 APP_LOG = "/var/colab/app.log"
 URL_MARKER = "COLAB_YOGA_URL="
+CLOUDFLARE_CONFIG_FILE = "/content/colab_yoga_cloudflare.json"
+CLOUDFLARED_BIN = "/content/cloudflared"
+CLOUDFLARED_PID_FILE = "/content/cloudflared.pid"
+CLOUDFLARED_LOG_FILE = "/content/cloudflared.log"
+CLOUDFLARED_DOWNLOAD_URL = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
 
 BOOT_TIME = time.time()
 LAST_ACTIVE_TIME = time.time()
@@ -590,7 +595,7 @@ def _probe_kernel_llama_8081() -> Optional[Dict[str, Any]]:
     else:
         alias = ""
         try:
-            with opener.open("http://127.0.0.1:8081/v1/models", timeout=1.5) as m_resp:
+            with opener.open(_llama_8081_request("http://127.0.0.1:8081/v1/models"), timeout=1.5) as m_resp:
                 data = json.loads(m_resp.read().decode("utf-8", errors="replace")).get("data") or []
                 if data and data[0].get("id"):
                     alias = str(data[0]["id"])
@@ -617,65 +622,206 @@ LLM_8081_STATE: Dict[str, Any] = {
     "slots_busy": 0,
     "n_ctx_per_slot": 0,
     "tokens_seen": 0,
+    "decode_tps": 0.0,
+    "last_decode_tps": 0.0,
+    "prefill_tps": 0.0,
+    "phase": "idle",
+    "speculative": False,
+    "ctx_used_tokens": 0,
+    "cache_hit_pct": -1.0,
     "last_active_ts": 0.0,
     "checked_ts": 0.0,
 }
 _LLM_8081_FINGERPRINT: Optional[Tuple[int, Tuple[str, ...]]] = None
+_SLOT_PREV_SAMPLES: Dict[int, Dict[str, Any]] = {}
+_SLOTS_SAMPLE_LOCK = threading.Lock()
 _SLOT_TOKEN_KEYS = ("n_past", "n_decoded", "n_prompt_tokens")
 # id_task: llama-server gives every completion a new task id (health, models and slots
 # queries do not), so two identical short requests between samples still count.
 _SLOT_TIME_KEYS = ("id_task", "last_request_time", "t_last_used", "last_used")
 
 
+def _slot_decoded(slot: Dict[str, Any]) -> int:
+    nt = slot.get("next_token")
+    if isinstance(nt, list) and nt and isinstance(nt[0], dict):
+        v = nt[0].get("n_decoded")
+        if isinstance(v, (int, float)):
+            return int(v)
+    elif isinstance(nt, dict):
+        v = nt.get("n_decoded")
+        if isinstance(v, (int, float)):
+            return int(v)
+    v = slot.get("n_decoded")
+    return int(v) if isinstance(v, (int, float)) else 0
+
+
 def _sample_llama_8081_slots() -> bool:
     """Sample :8081 /slots. True when it shows inference since the previous sample: a busy
     slot, a moved token counter, a changed last-request stamp, or the first answer after
-    the server appears."""
+    the server appears. Also computes live decode/prefill tok/s, concurrency phase,
+    speculative mode, active context usage and KV cache hit rate."""
     global _LLM_8081_FINGERPRINT
-    now = time.time()
-    LLM_8081_STATE["checked_ts"] = now
-    try:
-        with _local_opener().open("http://127.0.0.1:8081/slots", timeout=2.0) as resp:
-            slots = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except Exception:
-        # Keep the last fingerprint: a flapping :8081 must not count as activity on every
-        # recovery and hold the VM past the idle limit.
-        LLM_8081_STATE.update(online=False, slots_total=0, slots_busy=0)
-        return False
-    if isinstance(slots, dict):
-        slots = slots.get("slots") or slots.get("data") or []
-    if not isinstance(slots, list):
-        slots = []
-    busy, tokens, stamps, n_ctx = 0, 0, [], 0
-    for slot in slots:
-        if not isinstance(slot, dict):
-            continue
-        if slot.get("is_processing"):
-            busy += 1
-        for key in _SLOT_TOKEN_KEYS:
-            val = slot.get(key)
-            if isinstance(val, (int, float)):
-                tokens += int(val)
-                break
-        for key in _SLOT_TIME_KEYS:
-            val = slot.get(key)
-            if val not in (None, ""):
-                stamps.append(str(val))
-        if isinstance(slot.get("n_ctx"), (int, float)):
-            n_ctx = max(n_ctx, int(slot["n_ctx"]))
-    fp = (tokens, tuple(stamps))
-    active = busy > 0 or _LLM_8081_FINGERPRINT is None or fp != _LLM_8081_FINGERPRINT
-    _LLM_8081_FINGERPRINT = fp
-    if active:
-        LLM_8081_STATE["last_active_ts"] = now
-    LLM_8081_STATE.update(
-        online=True,
-        slots_total=len(slots),
-        slots_busy=busy,
-        n_ctx_per_slot=n_ctx,
-        tokens_seen=tokens,
-    )
-    return active
+    with _SLOTS_SAMPLE_LOCK:
+        now = time.time()
+        mono_now = _mono()
+        LLM_8081_STATE["checked_ts"] = now
+        try:
+            with _local_opener().open(_llama_8081_request("http://127.0.0.1:8081/slots"), timeout=2.0) as resp:
+                slots = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception:
+            # Keep the last fingerprint: a flapping :8081 must not count as activity on every
+            # recovery and hold the VM past the idle limit.
+            _SLOT_PREV_SAMPLES.clear()
+            LLM_8081_STATE.update(
+                online=False,
+                slots_total=0,
+                slots_busy=0,
+                decode_tps=0.0,
+                prefill_tps=0.0,
+                phase="idle",
+                speculative=False,
+            )
+            return False
+        if isinstance(slots, dict):
+            slots = slots.get("slots") or slots.get("data") or []
+        if not isinstance(slots, list):
+            slots = []
+
+        busy, tokens, stamps, n_ctx = 0, 0, [], 0
+        speculative = False
+        decode_tps_sum = 0.0
+        prefill_tps_sum = 0.0
+        any_generating = False
+        active_ctx_max = 0
+        prompt_total_sum = 0
+        prompt_cache_sum = 0
+        seen_slot_ids = set()
+
+        for idx, slot in enumerate(slots):
+            if not isinstance(slot, dict):
+                continue
+            slot_id = int(slot["id"]) if isinstance(slot.get("id"), (int, float)) else idx
+            seen_slot_ids.add(slot_id)
+            if slot.get("speculative"):
+                speculative = True
+            if isinstance(slot.get("n_ctx"), (int, float)):
+                n_ctx = max(n_ctx, int(slot["n_ctx"]))
+            for key in _SLOT_TOKEN_KEYS:
+                val = slot.get(key)
+                if isinstance(val, (int, float)):
+                    tokens += int(val)
+                    break
+            decoded = _slot_decoded(slot)
+            if decoded > 0:
+                tokens += decoded
+            for key in _SLOT_TIME_KEYS:
+                val = slot.get(key)
+                if val not in (None, ""):
+                    stamps.append(str(val))
+
+            is_busy = bool(slot.get("is_processing"))
+            task_id = slot.get("id_task")
+            n_prompt = int(slot["n_prompt_tokens"]) if isinstance(slot.get("n_prompt_tokens"), (int, float)) else 0
+            n_proc = int(slot["n_prompt_tokens_processed"]) if isinstance(slot.get("n_prompt_tokens_processed"), (int, float)) else 0
+            n_cache = int(slot["n_prompt_tokens_cache"]) if isinstance(slot.get("n_prompt_tokens_cache"), (int, float)) else 0
+
+            if is_busy:
+                busy += 1
+                if decoded > 0:
+                    any_generating = True
+                if n_prompt > 0 or decoded > 0:
+                    active_ctx_max = max(active_ctx_max, n_prompt + decoded)
+                if n_prompt > 0:
+                    prompt_total_sum += n_prompt
+                    prompt_cache_sum += max(0, min(n_prompt, n_cache))
+
+                prev = _SLOT_PREV_SAMPLES.get(slot_id)
+                slot_dec_tps = 0.0
+                slot_pre_tps = 0.0
+                if prev is not None and prev.get("task_id") == task_id:
+                    dt = mono_now - float(prev.get("mono_ts") or 0.0)
+                    if dt >= 0.15:
+                        d_dec = decoded - int(prev.get("decoded") or 0)
+                        d_pre = n_proc - int(prev.get("n_proc") or 0)
+                        if d_dec > 0:
+                            slot_dec_tps = d_dec / dt
+                            any_generating = True
+                        elif decoded > 0 and dt < 3.5:
+                            # Hold last instant speed briefly across short pauses so UI does not flicker to 0.
+                            slot_dec_tps = float(prev.get("dec_tps") or 0.0)
+                        if d_pre > 0 and decoded == 0:
+                            slot_pre_tps = d_pre / dt
+                decode_tps_sum += slot_dec_tps
+                prefill_tps_sum += slot_pre_tps
+                _SLOT_PREV_SAMPLES[slot_id] = {
+                    "task_id": task_id,
+                    "decoded": decoded,
+                    "n_proc": n_proc,
+                    "mono_ts": mono_now,
+                    "dec_tps": slot_dec_tps,
+                }
+            else:
+                _SLOT_PREV_SAMPLES.pop(slot_id, None)
+
+        for old_id in list(_SLOT_PREV_SAMPLES):
+            if old_id not in seen_slot_ids:
+                _SLOT_PREV_SAMPLES.pop(old_id, None)
+
+        fp = (tokens, tuple(stamps))
+        active = busy > 0 or _LLM_8081_FINGERPRINT is None or fp != _LLM_8081_FINGERPRINT
+        _LLM_8081_FINGERPRINT = fp
+        if active:
+            LLM_8081_STATE["last_active_ts"] = now
+
+        decode_tps = round(decode_tps_sum, 1) if busy > 0 else 0.0
+        prefill_tps = round(prefill_tps_sum, 1) if busy > 0 else 0.0
+        if busy == 0:
+            phase = "idle"
+        elif any_generating or decode_tps > 0:
+            phase = "generating"
+        else:
+            phase = "prefill"
+
+        last_decode = float(LLM_8081_STATE.get("last_decode_tps") or 0.0)
+        if decode_tps > 0:
+            last_decode = decode_tps
+
+        ctx_used = int(LLM_8081_STATE.get("ctx_used_tokens") or 0)
+        cache_hit = float(LLM_8081_STATE.get("cache_hit_pct") if LLM_8081_STATE.get("cache_hit_pct") is not None else -1.0)
+        if busy > 0 and active_ctx_max > 0:
+            ctx_used = active_ctx_max
+        if busy > 0 and prompt_total_sum > 0:
+            cache_hit = round(min(100.0, max(0.0, prompt_cache_sum * 100.0 / prompt_total_sum)), 1)
+
+        LLM_8081_STATE.update(
+            online=True,
+            slots_total=len(slots),
+            slots_busy=busy,
+            n_ctx_per_slot=n_ctx,
+            tokens_seen=tokens,
+            decode_tps=decode_tps,
+            last_decode_tps=last_decode,
+            prefill_tps=prefill_tps,
+            phase=phase,
+            speculative=speculative,
+            ctx_used_tokens=ctx_used,
+            cache_hit_pct=cache_hit,
+        )
+        return active
+
+
+def _slots_telemetry_loop() -> None:
+    """Fast local /slots sampler for live tok/s and concurrency telemetry (1 s when busy,
+    2.5 s when idle). Runs in its own daemon thread alongside the 5 s idle watchdog."""
+    while True:
+        interval = 1.0 if LLM_8081_STATE.get("slots_busy", 0) > 0 else 2.5
+        time.sleep(interval)
+        if LLM_8081_STATE.get("online"):
+            try:
+                if _sample_llama_8081_slots():
+                    touch_activity()
+            except Exception:
+                pass
 
 
 LOADED_MODEL_IDS: List[str] = []  # at most one: whatever :8081 serves, as of the last probe
@@ -686,8 +832,19 @@ def _apply_kernel_8081_probe() -> Optional[Dict[str, Any]]:
     k8081 = _probe_kernel_llama_8081()
     if k8081 is None:
         LOADED_MODEL_IDS[:] = []
-        LLM_8081_STATE.update(online=False, alias="", model_id="")
+        _SLOT_PREV_SAMPLES.clear()
+        LLM_8081_STATE.update(
+            online=False, alias="", model_id="",
+            decode_tps=0.0, last_decode_tps=0.0, prefill_tps=0.0,
+            phase="idle", speculative=False, ctx_used_tokens=0, cache_hit_pct=-1.0,
+        )
         return None
+    if k8081["served_alias"] != LLM_8081_STATE.get("alias"):
+        _SLOT_PREV_SAMPLES.clear()
+        LLM_8081_STATE.update(
+            decode_tps=0.0, last_decode_tps=0.0, prefill_tps=0.0,
+            phase="idle", ctx_used_tokens=0, cache_hit_pct=-1.0,
+        )
     LLM_8081_STATE.update(online=True, alias=k8081["served_alias"], model_id=k8081["model_id"])
     ident = k8081["model_id"] or k8081["served_alias"]  # a model outside the runners file is listed by alias
     LOADED_MODEL_IDS[:] = [ident] if ident else []  # one assignment: a status reader never sees it half-built
@@ -710,6 +867,7 @@ def reset_status_caches() -> None:
     """Forget every cached status input (tests; also safe at runtime)."""
     global _ALIAS_MEMO
     _ALIAS_MEMO = (0.0, "")
+    _SLOT_PREV_SAMPLES.clear()
     _PROBE_CELL.invalidate()
     _HARDWARE_CELL.invalidate()
     _RUNNER_ALIAS_MEMO.update(sig=None, map={})
@@ -999,10 +1157,327 @@ def get_mcp_bridge_status() -> Dict[str, Any]:
     st = {k: MCP_BRIDGE_STATE[k] for k in ("listening", "owner", "reachable", "error")}
     # The same target _ensure_mcp_bridge forwards to: without one (no local_tailscale_ip in the
     # runners) nothing is forwarded, which is a choice, not a fault.
-    st["configured"] = bool(_kernel_mcp_target())
+    st["configured"] = bool(_kernel_mcp_target()) and not _tailscale_disabled()
     checked = float(MCP_BRIDGE_STATE["checked_ts"] or 0.0)
     st["checked_age_s"] = int(time.time() - checked) if checked > 0 else -1
     return st
+
+
+# ==============================================================================
+# Cloudflare Named Tunnel (exposes local :8081 over HTTPS without Tailscale)
+# ==============================================================================
+CLOUDFLARE_STATE: Dict[str, Any] = {
+    "running": False,
+    "pid": 0,
+    "error": "",
+}
+_CLOUDFLARE_LOCK = threading.Lock()
+
+
+def load_cloudflare_config() -> Dict[str, Any]:
+    cfg: Dict[str, Any] = {
+        "enabled": False,
+        "token": "",
+        "public_url": "",
+        "disable_tailscale": True,
+        "api_key": "",
+    }
+    try:
+        with open(CLOUDFLARE_CONFIG_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            cfg["enabled"] = bool(raw.get("enabled", False))
+            cfg["token"] = str(raw.get("token") or "").strip()
+            cfg["public_url"] = str(raw.get("public_url") or "").strip().rstrip("/")
+            cfg["disable_tailscale"] = bool(raw.get("disable_tailscale", True))
+            cfg["api_key"] = str(raw.get("api_key") or "").strip()
+    except OSError:
+        pass
+    except Exception:
+        pass
+    return cfg
+
+
+def save_cloudflare_config(
+    enabled: bool,
+    token: Optional[str] = None,
+    public_url: Optional[str] = None,
+    disable_tailscale: Optional[bool] = None,
+    api_key: Optional[str] = None,
+    clear_token: bool = False,
+    clear_api_key: bool = False,
+) -> Dict[str, Any]:
+    cur = load_cloudflare_config()
+    cur["enabled"] = bool(enabled)
+    if clear_token:
+        cur["token"] = ""
+    elif token is not None and token.strip():
+        cur["token"] = token.strip()
+    if public_url is not None:
+        cur["public_url"] = public_url.strip().rstrip("/")
+    if disable_tailscale is not None:
+        cur["disable_tailscale"] = bool(disable_tailscale)
+    if clear_api_key:
+        cur["api_key"] = ""
+    elif api_key is not None and api_key.strip():
+        cur["api_key"] = api_key.strip()
+    parent = os.path.dirname(CLOUDFLARE_CONFIG_FILE)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = CLOUDFLARE_CONFIG_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
+        json.dump(cur, f, ensure_ascii=False, indent=2)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, CLOUDFLARE_CONFIG_FILE)
+    try:
+        os.chmod(CLOUDFLARE_CONFIG_FILE, 0o600)
+    except OSError:
+        pass
+    return cur
+
+
+def _tailscale_disabled() -> bool:
+    cfg = load_cloudflare_config()
+    return bool(cfg["enabled"] and cfg["disable_tailscale"])
+
+
+def _llama_8081_api_key() -> str:
+    cfg = load_cloudflare_config()
+    if cfg["enabled"] and cfg["api_key"]:
+        return cfg["api_key"]
+    return os.environ.get("LLAMA_API_KEY", "").strip()
+
+
+def _llama_8081_request(url: str) -> Any:
+    """Plain URL string when no API key is set (keeps test fakes simple), or a Request with
+    Bearer authorization when llama-server :8081 requires an API key."""
+    key = _llama_8081_api_key()
+    if not key:
+        return url
+    return urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
+
+
+def _llama_8081_has_auth() -> Optional[bool]:
+    """True when the live llama-server :8081 process has an API key configured, False when
+    it runs without one, None when not found or /proc is unavailable."""
+    if not os.path.isdir("/proc"):
+        return None
+    try:
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                raw_cmd = open(f"/proc/{name}/cmdline", "rb").read()
+            except OSError:
+                continue
+            if b"llama-server" not in raw_cmd or b"8081" not in raw_cmd:
+                continue
+            parts = [p.decode("utf-8", errors="replace") for p in raw_cmd.split(b"\x00") if p]
+            if any(p in ("--api-key", "--api-key-file") or p.startswith("--api-key=") or p.startswith("--api-key-file=") for p in parts):
+                return True
+            try:
+                raw_env = open(f"/proc/{name}/environ", "rb").read()
+                for entry in raw_env.split(b"\x00"):
+                    if entry.startswith(b"LLAMA_API_KEY=") and len(entry) > len(b"LLAMA_API_KEY="):
+                        return True
+            except OSError:
+                pass
+            return False
+    except OSError:
+        return None
+    return None
+
+
+def _pid_is_cloudflared(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    cmd_path = f"/proc/{pid}/cmdline"
+    if os.path.exists(cmd_path):
+        try:
+            raw = open(cmd_path, "rb").read()
+            if b"cloudflared" not in raw:
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _read_cloudflared_pid() -> int:
+    try:
+        with open(CLOUDFLARED_PID_FILE, "r", encoding="utf-8") as f:
+            return int(f.read().strip())
+    except Exception:
+        return 0
+
+
+def _download_cloudflared(dest: str = CLOUDFLARED_BIN) -> None:
+    parent = os.path.dirname(dest)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = dest + ".download"
+    req = urllib.request.Request(CLOUDFLARED_DOWNLOAD_URL, headers={"User-Agent": "Colab-yoga"})
+    with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as out:
+        shutil.copyfileobj(resp, out)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, dest)
+
+
+def _stop_cloudflare_tunnel() -> None:
+    pid = _read_cloudflared_pid() or int(CLOUDFLARE_STATE.get("pid") or 0)
+    if pid and _pid_is_cloudflared(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        for _ in range(15):
+            if not _pid_is_cloudflared(pid):
+                break
+            time.sleep(0.2)
+        if _pid_is_cloudflared(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    try:
+        os.remove(CLOUDFLARED_PID_FILE)
+    except OSError:
+        pass
+    CLOUDFLARE_STATE.update(running=False, pid=0, error="")
+
+
+def _stop_tailscale() -> None:
+    try:
+        subprocess.run(["pkill", "-x", "tailscaled"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def _tail_cloudflared_error(token: str) -> str:
+    try:
+        with open(CLOUDFLARED_LOG_FILE, "r", encoding="utf-8", errors="replace") as f:
+            lines = [ln.strip() for ln in f.read().splitlines() if ln.strip()]
+        msg = " / ".join(lines[-2:]) if lines else "cloudflared 启动后立即退出"
+    except OSError:
+        msg = "cloudflared 启动后立即退出"
+    if token:
+        msg = msg.replace(token, "<redacted>")
+    return msg[:180]
+
+
+def _ensure_cloudflare_tunnel(force_restart: bool = False) -> bool:
+    """Keep cloudflared running when enabled in CLOUDFLARE_CONFIG_FILE. Token is passed
+    strictly via TUNNEL_TOKEN in the subprocess environment, never in argv or logs."""
+    with _CLOUDFLARE_LOCK:
+        cfg = load_cloudflare_config()
+        if not cfg["enabled"]:
+            _stop_cloudflare_tunnel()
+            return False
+        token = cfg["token"]
+        if not token:
+            CLOUDFLARE_STATE.update(running=False, pid=0, error="未配置 Cloudflare Tunnel Token")
+            return False
+        pid = _read_cloudflared_pid() or int(CLOUDFLARE_STATE.get("pid") or 0)
+        if pid and _pid_is_cloudflared(pid) and not force_restart:
+            CLOUDFLARE_STATE.update(running=True, pid=pid, error="")
+            return True
+        if pid:
+            _stop_cloudflare_tunnel()
+        try:
+            if not os.path.isfile(CLOUDFLARED_BIN) or not os.access(CLOUDFLARED_BIN, os.X_OK):
+                print("[Cloudflare] 正在下载 cloudflared ...", flush=True)
+                _download_cloudflared(CLOUDFLARED_BIN)
+            env = os.environ.copy()
+            env["TUNNEL_TOKEN"] = token
+            log_parent = os.path.dirname(CLOUDFLARED_LOG_FILE)
+            if log_parent:
+                os.makedirs(log_parent, exist_ok=True)
+            with open(CLOUDFLARED_LOG_FILE, "a", encoding="utf-8", newline="") as log:
+                proc = subprocess.Popen(
+                    [CLOUDFLARED_BIN, "tunnel", "--no-autoupdate", "run"],
+                    env=env,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            with open(CLOUDFLARED_PID_FILE, "w", encoding="utf-8", newline="") as pf:
+                pf.write(str(proc.pid))
+            for _ in range(10):
+                if proc.poll() is not None:
+                    err = _tail_cloudflared_error(token)
+                    CLOUDFLARE_STATE.update(running=False, pid=0, error=err)
+                    print(f"[Cloudflare] 启动失败：{err}", flush=True)
+                    return False
+                time.sleep(0.2)
+            CLOUDFLARE_STATE.update(running=True, pid=proc.pid, error="")
+            pub = cfg["public_url"] or "已配置域名"
+            print(f"[Cloudflare] Tunnel 已启动 (pid {proc.pid}, {pub})", flush=True)
+            return True
+        except Exception as e:
+            err = str(e)
+            if token:
+                err = err.replace(token, "<redacted>")
+            err = err[:180] or type(e).__name__
+            CLOUDFLARE_STATE.update(running=False, pid=0, error=err)
+            print(f"[Cloudflare] 启动异常：{err}", flush=True)
+            return False
+
+
+def get_cloudflare_status() -> Dict[str, Any]:
+    cfg = load_cloudflare_config()
+    pid = _read_cloudflared_pid() or int(CLOUDFLARE_STATE.get("pid") or 0)
+    running = bool(pid and _pid_is_cloudflared(pid))
+    if not running and CLOUDFLARE_STATE.get("running"):
+        CLOUDFLARE_STATE.update(running=False, pid=0)
+    return {
+        "enabled": bool(cfg["enabled"]),
+        "configured": bool(cfg["token"]),
+        "running": running,
+        "pid": pid if running else 0,
+        "public_url": cfg["public_url"],
+        "disable_tailscale": bool(cfg["disable_tailscale"]),
+        "api_key_configured": bool(cfg["api_key"]),
+        "llm_auth_active": _llama_8081_has_auth(),
+        "error": str(CLOUDFLARE_STATE.get("error") or ""),
+    }
+
+
+def _prepare_runner_code(code: str, disable_tailscale: bool = False, has_env_api_key: bool = False) -> str:
+    """Adapt a colab_kernel runner script in memory (never rewriting the runners file on disk):
+    - skip Tailscale download/startup when Cloudflare-only mode is active;
+    - honor LLAMA_API_KEY in the runner's own localhost warmup calls when set."""
+    out = code
+    if disable_tailscale and "def prepare_tailscale():" in out:
+        guard = (
+            "def prepare_tailscale():\n"
+            "    if os.environ.get('COLAB_YOGA_DISABLE_TAILSCALE') == '1':\n"
+            "        print('[并行任务] 已启用 Cloudflare Tunnel，跳过 Tailscale 启动', flush=True)\n"
+            "        return"
+        )
+        out = out.replace("def prepare_tailscale():", guard, 1)
+        out = out.replace(
+            "    status = ts('serve', 'status').stdout\n    if SERVICE_FQDN not in status:",
+            "    if os.environ.get('COLAB_YOGA_DISABLE_TAILSCALE') != '1':\n"
+            "        status = ts('serve', 'status').stdout\n"
+            "        if SERVICE_FQDN not in status:\n"
+            "            raise RuntimeError('Service 未生效，serve status:' + chr(10) + status)\n"
+            "    if False:",
+            1,
+        )
+    if has_env_api_key and "AUTH = {'Authorization': 'Bearer ' + KEY}" in out:
+        out = out.replace(
+            "AUTH = {'Authorization': 'Bearer ' + KEY}",
+            "AUTH = {'Authorization': 'Bearer ' + (os.environ.get('LLAMA_API_KEY') or KEY)}",
+            1,
+        )
+    return out
 
 
 # ==============================================================================
@@ -1046,10 +1521,14 @@ def _run_kernel_llm_boot(target_id: str, hf_token: str = "") -> Tuple[bool, str]
     info = runners[target_id]
     name = model_display_name(target_id)
     k8081 = _probe_kernel_llama_8081()
+    cf_cfg = load_cloudflare_config()
     if k8081 and k8081["model_id"] == target_id:
         _sync_kernel_8081_to_loaded_runtimes()
         msg = f"{name} 已在 :8081 运行并就绪（{k8081['mode_label']}）！"
-        _ensure_mcp_bridge()
+        if cf_cfg["enabled"]:
+            _ensure_cloudflare_tunnel()
+        if not _tailscale_disabled():
+            _ensure_mcp_bridge()
         TASK_STATE.update(progress=1.0, message=msg)
         return True, msg
 
@@ -1078,8 +1557,19 @@ def _run_kernel_llm_boot(target_id: str, hf_token: str = "") -> Tuple[bool, str]
         env["PYTHONIOENCODING"] = "utf-8"
         if hf_token and hf_token.strip():
             env["HF_TOKEN"] = hf_token.strip()
+        disable_ts = bool(cf_cfg["enabled"] and cf_cfg["disable_tailscale"])
+        cf_api_key = cf_cfg["api_key"] if cf_cfg["enabled"] else ""
+        if disable_ts:
+            env["COLAB_YOGA_DISABLE_TAILSCALE"] = "1"
+        if cf_api_key:
+            env["LLAMA_API_KEY"] = cf_api_key
+        runner_code = _prepare_runner_code(
+            info["code"],
+            disable_tailscale=disable_ts,
+            has_env_api_key=bool(cf_api_key),
+        )
         proc = subprocess.Popen(
-            [sys.executable, "-u", "-c", info["code"]],
+            [sys.executable, "-u", "-c", runner_code],
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -1114,8 +1604,17 @@ def _run_kernel_llm_boot(target_id: str, hf_token: str = "") -> Tuple[bool, str]
         if not k_now:
             return False, f"{name} 脚本已退出但 :8081 未就绪，请检查日志。"
         # The boot script's own MCP forwarder thread died with it; host it here.
-        _ensure_mcp_bridge()
-        msg = f"{name} 已装载至显存并开启 Tailscale Service ({k_now['mode_label']})！"
+        if cf_cfg["enabled"]:
+            _ensure_cloudflare_tunnel()
+            if disable_ts:
+                _stop_tailscale()
+                msg = f"{name} 已装载至显存并开启 Cloudflare Tunnel ({k_now['mode_label']})！"
+            else:
+                _ensure_mcp_bridge()
+                msg = f"{name} 已装载至显存并开启 Cloudflare Tunnel 与 Tailscale ({k_now['mode_label']})！"
+        else:
+            _ensure_mcp_bridge()
+            msg = f"{name} 已装载至显存并开启 Tailscale Service ({k_now['mode_label']})！"
         TASK_STATE.update(progress=1.0, message=msg)
         return True, msg
     except Exception as e:
@@ -1191,12 +1690,18 @@ def _idle_watchdog_loop() -> None:
         # llama-server) count as use and keep the Jupyter heartbeat going.
         llm_active = _sample_llama_8081_slots()
         if LLM_8081_STATE["online"] and tick % MCP_BRIDGE_CHECK_TICKS == 0:
+            if not _tailscale_disabled():
+                try:
+                    _ensure_mcp_bridge()
+                    if tick % MCP_BRIDGE_SELFTEST_TICKS == 0:
+                        _mcp_bridge_selftest()
+                except Exception as e:
+                    MCP_BRIDGE_STATE["error"] = str(e)[:160]
+        if tick % MCP_BRIDGE_CHECK_TICKS == 0 and load_cloudflare_config()["enabled"]:
             try:
-                _ensure_mcp_bridge()
-                if tick % MCP_BRIDGE_SELFTEST_TICKS == 0:
-                    _mcp_bridge_selftest()
+                _ensure_cloudflare_tunnel()
             except Exception as e:
-                MCP_BRIDGE_STATE["error"] = str(e)[:160]
+                CLOUDFLARE_STATE["error"] = str(e)[:160]
         if llm_active or TASK_STATE["is_downloading"] or TASK_STATE["is_loading_vram"]:
             touch_activity()
             continue
@@ -1231,6 +1736,16 @@ class IdleConfigRequest(BaseModel):
     idle_timeout_minutes: int = 30
 
 
+class CloudflareConfigRequest(BaseModel):
+    enabled: bool = False
+    token: Optional[str] = None
+    public_url: Optional[str] = None
+    disable_tailscale: Optional[bool] = None
+    api_key: Optional[str] = None
+    clear_token: bool = False
+    clear_api_key: bool = False
+
+
 def get_status() -> Dict[str, Any]:
     _sync_kernel_8081_if_stale()
     hw = get_hardware_snapshot()
@@ -1257,6 +1772,7 @@ def get_status() -> Dict[str, Any]:
         "console_lines": get_console_lines(),
         "context_length": CONTEXT_LENGTH,
         "llm_server": get_llm_8081_status(),
+        "cloudflare_tunnel": get_cloudflare_status(),
     }
 
 
@@ -1319,6 +1835,28 @@ def create_app() -> FastAPI:
         touch_activity()
         return get_status()
 
+    @app.post("/api/config_cloudflare")
+    def api_config_cloudflare(req: CloudflareConfigRequest):
+        prev = load_cloudflare_config()
+        cfg = save_cloudflare_config(
+            enabled=req.enabled,
+            token=req.token,
+            public_url=req.public_url,
+            disable_tailscale=req.disable_tailscale,
+            api_key=req.api_key,
+            clear_token=req.clear_token,
+            clear_api_key=req.clear_api_key,
+        )
+        token_changed = bool(req.token and req.token.strip() and req.token.strip() != prev.get("token"))
+        if cfg["enabled"]:
+            _ensure_cloudflare_tunnel(force_restart=token_changed)
+            if cfg["disable_tailscale"]:
+                _stop_tailscale()
+        else:
+            _stop_cloudflare_tunnel()
+        touch_activity()
+        return get_status()
+
     @app.post("/api/disconnect")
     def api_disconnect():
         ok, msg = disconnect_colab_runtime()
@@ -1371,7 +1909,10 @@ def main() -> None:
     print(f"Colab-yoga server {SERVER_VERSION} 启动中 (port {SERVER_PORT})，控制接口需要 Bearer 令牌", flush=True)
     # llama-server and the MCP forwarder are deliberately left to run on their own.
     threading.Thread(target=_idle_watchdog_loop, daemon=True).start()
+    threading.Thread(target=_slots_telemetry_loop, daemon=True).start()
     threading.Thread(target=_publish_tunnel, daemon=True).start()
+    if load_cloudflare_config()["enabled"]:
+        threading.Thread(target=_ensure_cloudflare_tunnel, daemon=True).start()
     import uvicorn
     uvicorn.run(create_app(), host="0.0.0.0", port=SERVER_PORT, log_level="warning")
 

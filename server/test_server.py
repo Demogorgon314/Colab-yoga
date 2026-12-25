@@ -28,9 +28,16 @@ CONTRACT_STATUS_FIELDS = {
     "disk_used_gb", "disk_total_gb", "uptime_seconds", "session_cu_used", "cu_burn_rate_per_hour",
     "idle_timeout_minutes", "idle_remaining_seconds", "loaded_model_ids", "is_downloading",
     "is_loading_vram", "task_progress", "task_message", "console_lines", "context_length", "llm_server",
+    "cloudflare_tunnel",
+}
+CONTRACT_CLOUDFLARE_FIELDS = {
+    "enabled", "configured", "running", "pid", "public_url", "disable_tailscale",
+    "api_key_configured", "llm_auth_active", "error",
 }
 CONTRACT_LLM_FIELDS = {
     "online", "alias", "model_id", "slots_total", "slots_busy", "n_ctx_per_slot", "tokens_seen",
+    "decode_tps", "last_decode_tps", "prefill_tps", "phase", "speculative",
+    "ctx_used_tokens", "cache_hit_pct",
     "last_active_age_s", "mcp_bridge",
 }
 CONTRACT_MCP_FIELDS = {"listening", "owner", "reachable", "error", "configured", "checked_age_s"}
@@ -399,6 +406,7 @@ class HttpApiTest(BoundStatusTestCase):
         self.assertEqual(set(body), CONTRACT_STATUS_FIELDS)
         self.assertEqual(set(body["llm_server"]), CONTRACT_LLM_FIELDS)
         self.assertEqual(set(body["llm_server"]["mcp_bridge"]), CONTRACT_MCP_FIELDS)
+        self.assertEqual(set(body["cloudflare_tunnel"]), CONTRACT_CLOUDFLARE_FIELDS)
         self.assertEqual(body["server_version"], srv.SERVER_VERSION)
         self.assertEqual(body["gpu_name"], HARDWARE["gpu_name"])
         self.assertAlmostEqual(body["session_cu_used"], round(1800 / 3600 * 10.05, 3))
@@ -1591,6 +1599,184 @@ class McpBridgeConfiguredTests(unittest.TestCase):
             self.assertIn(key, st)
         with mock.patch.object(srv, "_kernel_mcp_target", return_value=("100.64.0.1", 3426, 1055)):
             self.assertIs(srv.get_mcp_bridge_status()["configured"], True)
+
+
+class CloudflareTunnelTests(unittest.TestCase):
+    """Cloudflare Named Tunnel config, runner adaptation, auth probing, and status redaction."""
+
+    def test_config_roundtrip_preserves_secrets_and_never_leaks_in_status(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "cf.json")
+            pid_path = os.path.join(td, "cf.pid")
+            with mock.patch.object(srv, "CLOUDFLARE_CONFIG_FILE", cfg_path), \
+                 mock.patch.object(srv, "CLOUDFLARED_PID_FILE", pid_path), \
+                 mock.patch.dict(srv.CLOUDFLARE_STATE, {"running": False, "pid": 0, "error": ""}):
+                saved = srv.save_cloudflare_config(
+                    enabled=True,
+                    token="ey-cf-secret-token-value",
+                    public_url="https://llm.example.com/",
+                    disable_tailscale=True,
+                    api_key="sk-colab-secret-key",
+                )
+                self.assertEqual(saved["public_url"], "https://llm.example.com")
+                # Updating URL without re-sending token/api_key preserves existing secrets.
+                updated = srv.save_cloudflare_config(
+                    enabled=True,
+                    public_url="https://llm2.example.com",
+                )
+                self.assertEqual(updated["token"], "ey-cf-secret-token-value")
+                self.assertEqual(updated["api_key"], "sk-colab-secret-key")
+
+                st = srv.get_cloudflare_status()
+                st_json = json.dumps(st)
+                self.assertNotIn("ey-cf-secret-token-value", st_json)
+                self.assertNotIn("sk-colab-secret-key", st_json)
+                self.assertTrue(st["enabled"])
+                self.assertTrue(st["configured"])
+                self.assertTrue(st["api_key_configured"])
+                self.assertEqual(st["public_url"], "https://llm2.example.com")
+
+    def test_prepare_runner_code_skips_tailscale_and_uses_env_api_key(self) -> None:
+        import ast
+
+        sample = (
+            "import os\n"
+            "KEY = 'old-key'\n"
+            "AUTH = {'Authorization': 'Bearer ' + KEY}\n"
+            "SERVICE_FQDN = 'a.example.ts.net'\n"
+            "def ts(*a): return type('R', (), {'stdout': ''})()\n"
+            "def prepare_tailscale():\n"
+            "    ts('up')\n"
+            "if False:\n"
+            "    status = ts('serve', 'status').stdout\n"
+            "    if SERVICE_FQDN not in status:\n"
+            "        raise RuntimeError('Service 未生效')\n"
+        )
+        patched = srv._prepare_runner_code(sample, disable_tailscale=True, has_env_api_key=True)
+        ast.parse(patched)
+        ns = {}
+        with mock.patch.dict(os.environ, {"COLAB_YOGA_DISABLE_TAILSCALE": "1", "LLAMA_API_KEY": "sk-new"}):
+            exec(compile(patched, "<test>", "exec"), ns)
+            self.assertEqual(ns["AUTH"]["Authorization"], "Bearer sk-new")
+            # prepare_tailscale must return early without invoking ts('up')
+            called = []
+            ns["ts"] = lambda *a: called.append(a)
+            ns["prepare_tailscale"]()
+            self.assertEqual(called, [])
+
+    def test_llama_8081_request_adds_bearer_only_when_key_present(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "cf.json")
+            with mock.patch.object(srv, "CLOUDFLARE_CONFIG_FILE", cfg_path), \
+                 mock.patch.dict(os.environ, {"LLAMA_API_KEY": ""}, clear=False):
+                plain = srv._llama_8081_request("http://127.0.0.1:8081/slots")
+                self.assertIsInstance(plain, str)
+                srv.save_cloudflare_config(enabled=True, token="tok", api_key="sk-test-123")
+                req = srv._llama_8081_request("http://127.0.0.1:8081/slots")
+                self.assertEqual(req.get_header("Authorization"), "Bearer sk-test-123")
+
+    def test_ensure_cloudflare_tunnel_passes_token_only_via_env(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "cf.json")
+            pid_path = os.path.join(td, "cf.pid")
+            log_path = os.path.join(td, "cf.log")
+            bin_path = os.path.join(td, "cloudflared")
+            with open(bin_path, "wb") as f:
+                f.write(b"#!/bin/sh\n")
+            os.chmod(bin_path, 0o755)
+
+            captured = {}
+
+            class _FakeProc:
+                pid = 42424
+
+                def poll(self):
+                    return None
+
+            def fake_popen(cmd, env=None, **kwargs):
+                captured["cmd"] = cmd
+                captured["env"] = env
+                return _FakeProc()
+
+            with mock.patch.object(srv, "CLOUDFLARE_CONFIG_FILE", cfg_path), \
+                 mock.patch.object(srv, "CLOUDFLARED_PID_FILE", pid_path), \
+                 mock.patch.object(srv, "CLOUDFLARED_LOG_FILE", log_path), \
+                 mock.patch.object(srv, "CLOUDFLARED_BIN", bin_path), \
+                 mock.patch.object(srv.subprocess, "Popen", side_effect=fake_popen), \
+                 mock.patch.object(srv, "_pid_is_cloudflared", side_effect=lambda p: p == 42424), \
+                 mock.patch.object(srv.time, "sleep", lambda _: None), \
+                 mock.patch.dict(srv.CLOUDFLARE_STATE, {"running": False, "pid": 0, "error": ""}):
+                srv.save_cloudflare_config(enabled=True, token="cf-secret-tok", public_url="https://llm.example.com")
+                ok = srv._ensure_cloudflare_tunnel()
+                self.assertTrue(ok)
+                self.assertNotIn("cf-secret-tok", " ".join(captured["cmd"]))
+                self.assertEqual(captured["env"].get("TUNNEL_TOKEN"), "cf-secret-tok")
+                self.assertEqual(srv._read_cloudflared_pid(), 42424)
+
+
+class SlotsThroughputTests(unittest.TestCase):
+    """Live decode_tps, prefill_tps, concurrency sum, cache hit pct, and speculative flag."""
+
+    def test_concurrent_slots_compute_total_decode_tps_and_cache_hit(self) -> None:
+        srv.reset_status_caches()
+        t_seq = iter([100.0, 101.0, 102.0])
+        payloads = iter([
+            [
+                {
+                    "id": 0, "n_ctx": 524288, "speculative": True, "is_processing": True,
+                    "id_task": 11, "n_prompt_tokens": 10000, "n_prompt_tokens_processed": 100,
+                    "n_prompt_tokens_cache": 9500, "next_token": [{"n_decoded": 20}],
+                },
+                {
+                    "id": 1, "n_ctx": 524288, "speculative": True, "is_processing": True,
+                    "id_task": 12, "n_prompt_tokens": 10000, "n_prompt_tokens_processed": 500,
+                    "n_prompt_tokens_cache": 8500, "next_token": [{"n_decoded": 10}],
+                },
+            ],
+            [
+                {
+                    "id": 0, "n_ctx": 524288, "speculative": True, "is_processing": True,
+                    "id_task": 11, "n_prompt_tokens": 10000, "n_prompt_tokens_processed": 100,
+                    "n_prompt_tokens_cache": 9500, "next_token": [{"n_decoded": 120}],
+                },
+                {
+                    "id": 1, "n_ctx": 524288, "speculative": True, "is_processing": True,
+                    "id_task": 12, "n_prompt_tokens": 10000, "n_prompt_tokens_processed": 500,
+                    "n_prompt_tokens_cache": 8500, "next_token": [{"n_decoded": 90}],
+                },
+            ],
+            [
+                {"id": 0, "n_ctx": 524288, "speculative": True, "is_processing": False, "id_task": 11},
+                {"id": 1, "n_ctx": 524288, "speculative": True, "is_processing": False, "id_task": 12},
+            ],
+        ])
+
+        class _Opener:
+            def open(self, url, timeout=None):
+                return FakeResponse(json.dumps(next(payloads)).encode("utf-8"))
+
+        with mock.patch.object(srv, "_local_opener", return_value=_Opener()), \
+             mock.patch.object(srv, "_mono", side_effect=lambda: next(t_seq)), \
+             mock.patch.object(srv, "_llama_8081_api_key", return_value=""):
+            # First sample establishes baseline
+            self.assertTrue(srv._sample_llama_8081_slots())
+            # Second sample (+1.0s): slot 0 (+100 tok) + slot 1 (+80 tok) = 180.0 tok/s
+            self.assertTrue(srv._sample_llama_8081_slots())
+            st = srv.get_llm_8081_status()
+            self.assertEqual(st["slots_total"], 2)
+            self.assertEqual(st["slots_busy"], 2)
+            self.assertEqual(st["phase"], "generating")
+            self.assertTrue(st["speculative"])
+            self.assertAlmostEqual(st["decode_tps"], 180.0, places=1)
+            self.assertAlmostEqual(st["last_decode_tps"], 180.0, places=1)
+            self.assertEqual(st["ctx_used_tokens"], 10120)
+            self.assertAlmostEqual(st["cache_hit_pct"], 90.0, places=1)
+            # Third sample: idle preserves last_decode_tps while live decode_tps drops to 0.0
+            srv._sample_llama_8081_slots()
+            st_idle = srv.get_llm_8081_status()
+            self.assertEqual(st_idle["phase"], "idle")
+            self.assertEqual(st_idle["decode_tps"], 0.0)
+            self.assertAlmostEqual(st_idle["last_decode_tps"], 180.0, places=1)
 
 
 if __name__ == "__main__":

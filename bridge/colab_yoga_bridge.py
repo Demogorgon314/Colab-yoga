@@ -632,20 +632,103 @@ def _new_uuid():
     return uuid.uuid4()
 
 
-def _allocate_fresh_session(session_name: str, gpu_type: str) -> SessionState:
+def _is_retryable_assign_error(err: Exception) -> bool:
+    """True when a Colab assign error looks like transient capacity/network failure
+    worth retrying, False for auth/account-limit errors that retrying cannot fix."""
+    if isinstance(err, (AuthUnavailableError, KeyringError, KeyboardInterrupt, SystemExit)):
+        return False
+    if type(err).__name__ == "TooManyAssignmentsError":
+        return False
+    status = getattr(getattr(err, "response", None), "status_code", None)
+    msg = (str(err) + " " + str(getattr(err, "response_body", "") or "")).lower()
+    if status in (401, 412):
+        return False
+    if status == 403:
+        return any(w in msg for w in ("unavailable", "capacity", "quota", "busy", "try again", "no backend"))
+    return True
+
+
+def _short_assign_error(err: Exception) -> str:
+    status = getattr(getattr(err, "response", None), "status_code", None)
+    text = " ".join(str(err).split())
+    if len(text) > 120:
+        text = text[:117] + "..."
+    if status and str(status) not in text:
+        return f"HTTP {status}: {text}"
+    return text or type(err).__name__
+
+
+def _sleep_interruptible(seconds: float) -> None:
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return
+        time.sleep(min(1.0, rem))
+
+
+def _allocate_fresh_session(
+    session_name: str,
+    gpu_type: str,
+    retry_attempts: int = 1,
+    retry_interval: int = 15,
+) -> SessionState:
     accel = _resolve_gpu_accel(gpu_type)
-    shape = None if accel in SINGLE_SHAPE_GPUS else resolve_assign_shape(accel, high_mem=True)
+    initial_shape = None if accel in SINGLE_SHAPE_GPUS else resolve_assign_shape(accel, high_mem=True)
     gpu_desc = "G4 (RTX PRO 6000 · 96GB)" if accel == Accelerator.G4 else accel.value
-    print(f"WAKE_LOG: 🚀 正在向 Google Colab 申请分配 {gpu_desc} 实例...", flush=True)
-    ledger_poll()  # the balance right before billing starts: this session's exact starting point
+    unlimited = retry_attempts <= 0
+    max_attempts = 0 if unlimited else max(1, int(retry_attempts))
+    interval_s = max(3, int(retry_interval))
+
+    # When our own visible retry loop is active, disable colab-cli's silent inner retry
+    # so every attempt and wait prints WAKE_LOG in real time and cancels cleanly.
+    prev_inner_retries = os.environ.get("COLAB_CLI_ASSIGN_RETRIES")
+    if unlimited or max_attempts > 1:
+        os.environ["COLAB_CLI_ASSIGN_RETRIES"] = "0"
+
+    attempt = 0
+    res = None
+    shape = initial_shape
     try:
-        res = state.client.assign(_new_uuid(), variant=Variant.GPU, accelerator=accel, shape=shape)
-    except ColabRequestError as req_err:
-        if shape is not None and getattr(getattr(req_err, "response", None), "status_code", None) == 400:
-            shape = None
-            res = state.client.assign(_new_uuid(), variant=Variant.GPU, accelerator=accel, shape=None)
-        else:
-            raise
+        while True:
+            attempt += 1
+            shape = initial_shape
+            if attempt == 1:
+                print(f"WAKE_LOG: 🚀 正在向 Google Colab 申请分配 {gpu_desc} 实例...", flush=True)
+            else:
+                tag = f"第 {attempt} 次" if unlimited else f"第 {attempt}/{max_attempts} 次"
+                print(f"WAKE_LOG: 🔄 {tag}尝试申请 {gpu_desc} 实例...", flush=True)
+            ledger_poll()  # the balance right before billing starts: this session's exact starting point
+            try:
+                try:
+                    res = state.client.assign(_new_uuid(), variant=Variant.GPU, accelerator=accel, shape=shape)
+                except ColabRequestError as req_err:
+                    if shape is not None and getattr(getattr(req_err, "response", None), "status_code", None) == 400:
+                        shape = None
+                        res = state.client.assign(_new_uuid(), variant=Variant.GPU, accelerator=accel, shape=None)
+                    else:
+                        raise
+                break
+            except Exception as err:
+                has_more = unlimited or attempt < max_attempts
+                if has_more and _is_retryable_assign_error(err):
+                    next_tag = f"第 {attempt + 1} 次" if unlimited else f"第 {attempt + 1}/{max_attempts} 次"
+                    print(
+                        f"WAKE_LOG: ⏳ 申请 {gpu_desc} 暂未成功（{_short_assign_error(err)}），"
+                        f"{interval_s} 秒后进行{next_tag}重试...",
+                        flush=True,
+                    )
+                    _sleep_interruptible(interval_s)
+                    continue
+                if attempt > 1:
+                    raise RuntimeError(f"已连续尝试申请 {gpu_desc} {attempt} 次均失败：{_short_assign_error(err)}") from err
+                raise
+    finally:
+        if unlimited or max_attempts > 1:
+            if prev_inner_retries is None:
+                os.environ.pop("COLAB_CLI_ASSIGN_RETRIES", None)
+            else:
+                os.environ["COLAB_CLI_ASSIGN_RETRIES"] = prev_inner_retries
     if isinstance(res, PostAssignmentResponse):
         token = res.runtime_proxy_info.token
         url = res.runtime_proxy_info.url
@@ -726,6 +809,9 @@ def local_mcp_tunnel_configured(env=None) -> bool:
     env = os.environ if env is None else env
     if env.get("COLAB_LOCAL_MCP_AUTO") == "1":
         return True
+    cf = load_cloudflare_config()
+    if cf.get("enabled") and cf.get("disable_tailscale"):
+        return False
     path = resolve_runners_path()
     if not path:
         return False
@@ -757,6 +843,33 @@ def local_mcp_tunnel_configured(env=None) -> bool:
 
 
 SERVER_TOKEN_REMOTE = "content/colab_yoga_token"
+CLOUDFLARE_CONFIG_REMOTE = "content/colab_yoga_cloudflare.json"
+
+
+def _upload_cloudflare_config(contents, cfg: dict) -> None:
+    """Put the Cloudflare Tunnel config on the VM as /content/colab_yoga_cloudflare.json.
+    Goes through a private temp file removed right after; never logs token or api_key."""
+    fd, tmp = tempfile.mkstemp(prefix="colab-yoga-cf-")
+    try:
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        for attempt in range(4):
+            try:
+                contents.upload(tmp, CLOUDFLARE_CONFIG_REMOTE)
+                return
+            except Exception:
+                if attempt == 3:
+                    raise
+                time.sleep(2.5)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
 
 def _upload_server_token(contents, token: str) -> None:
@@ -818,7 +931,13 @@ def _release_fresh_session(session: SessionState):
         pass
 
 
-def cmd_wake(gpu_type: str = "G4", server_py_path: str = None, app_py_path: str = None) -> bool:
+def cmd_wake(
+    gpu_type: str = "G4",
+    server_py_path: str = None,
+    app_py_path: str = None,
+    retry_attempts: int = 1,
+    retry_interval: int = 15,
+) -> bool:
     """
     Wake/reuse Colab GPU VM, upload colab_yoga_server.py & runners, execute vm_boot.py.
     Returns True only when the server printed its WAKE_URL. An instance allocated by this
@@ -905,7 +1024,15 @@ def cmd_wake(gpu_type: str = "G4", server_py_path: str = None, app_py_path: str 
                     return False
 
         if not target_session:
-            target_session = _allocate_fresh_session(session_name, gpu_type)
+            if retry_attempts == 1 and retry_interval == 15:
+                target_session = _allocate_fresh_session(session_name, gpu_type)
+            else:
+                target_session = _allocate_fresh_session(
+                    session_name,
+                    gpu_type,
+                    retry_attempts=retry_attempts,
+                    retry_interval=retry_interval,
+                )
             fresh_session = target_session
             if not _wait_for_runtime_ready(target_session, timeout_s=50):
                 print("WAKE_LOG: ⏳ 容器仍在初始化，继续尝试连接内核...", flush=True)
@@ -934,6 +1061,13 @@ def cmd_wake(gpu_type: str = "G4", server_py_path: str = None, app_py_path: str 
         api_token = secrets.token_urlsafe(32)
         print("WAKE_LOG: 正在下发控制接口令牌...", flush=True)
         _upload_server_token(contents, api_token)
+
+        cf_cfg = load_cloudflare_config()
+        if cf_cfg.get("enabled") and cf_cfg.get("token"):
+            print("WAKE_LOG: 正在下发 Cloudflare Tunnel 配置...", flush=True)
+            _upload_cloudflare_config(contents, cf_cfg)
+        elif os.path.isfile(cloudflare_config_path()):
+            _upload_cloudflare_config(contents, {"enabled": False, "disable_tailscale": False})
 
         vm_boot_path = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "..", "server", "vm_boot.py"
@@ -1170,6 +1304,32 @@ def clear_server_token() -> None:
         os.remove(server_token_path())
     except OSError:
         pass
+
+
+def cloudflare_config_path() -> str:
+    return os.path.join(_colab_yoga_config_dir(), "cloudflare_tunnel.json")
+
+
+def load_cloudflare_config() -> dict:
+    cfg = {
+        "enabled": False,
+        "token": "",
+        "public_url": "",
+        "disable_tailscale": True,
+        "api_key": "",
+    }
+    try:
+        with open(cloudflare_config_path(), "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            cfg["enabled"] = bool(raw.get("enabled", False))
+            cfg["token"] = str(raw.get("token") or "").strip()
+            cfg["public_url"] = str(raw.get("public_url") or "").strip().rstrip("/")
+            cfg["disable_tailscale"] = bool(raw.get("disable_tailscale", True))
+            cfg["api_key"] = str(raw.get("api_key") or "").strip()
+    except Exception:
+        pass
+    return cfg
 
 
 def _pid_alive(pid: int) -> bool:
@@ -1791,6 +1951,18 @@ def main(argv=None):
         default="",
         help="Legacy argument; ignored in Colab-yoga",
     )
+    p_wake.add_argument(
+        "--retry-attempts",
+        type=int,
+        default=1,
+        help="GPU allocation attempts before giving up (0 = retry until cancelled; default 1)",
+    )
+    p_wake.add_argument(
+        "--retry-interval",
+        type=int,
+        default=15,
+        help="Seconds between GPU allocation retries (default 15, min 3)",
+    )
 
     sub.add_parser("stop_all")
     sub.add_parser("discover_url")
@@ -1809,7 +1981,13 @@ def main(argv=None):
     elif args.cmd == "wake":
         # Only wake reports failure through its exit code; the JSON commands always exit 0
         # and carry ok/error in their output, which is what the console parses.
-        return 0 if cmd_wake(args.gpu, server_py_path=args.server_py, app_py_path=args.app_py) else 1
+        return 0 if cmd_wake(
+            args.gpu,
+            server_py_path=args.server_py,
+            app_py_path=args.app_py,
+            retry_attempts=args.retry_attempts,
+            retry_interval=args.retry_interval,
+        ) else 1
     elif args.cmd == "stop_all":
         cmd_stop_all()
     elif args.cmd == "discover_url":

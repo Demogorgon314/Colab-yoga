@@ -11,6 +11,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,8 +39,9 @@ type Paths struct {
 	ConfigDir string // %LOCALAPPDATA%\Colab-yoga
 	Settings  string
 	Keeper    string
-	Ledger    string // the official balance as the keeper samples it (colab_yoga_bridge.py ledger_observe)
-	Token     string // the server's control token, written by the bridge (wake, discover_url)
+	Ledger     string // the official balance as the keeper samples it (colab_yoga_bridge.py ledger_observe)
+	Token      string // the server's control token, written by the bridge (wake, discover_url)
+	Cloudflare string // per-user Cloudflare Named Tunnel config & token (mode 0600)
 	// Runner scripts with real keys, exported by colab-gpu-llm-service's colab_kernel.py.
 	// Never part of a release package. The first that exists is used; the order matches
 	// resolve_runners_path in bridge/colab_yoga_bridge.py.
@@ -122,9 +125,10 @@ func pathsForOS(goos, local, appDir string) Paths {
 		ConfigDir: cfg,
 		Settings:  filepath.Join(cfg, "settings.json"),
 		Keeper:    filepath.Join(cfg, "keeper.json"),
-		Ledger:    filepath.Join(cfg, "ledger.json"),
-		Token:     filepath.Join(cfg, "server_token.json"),
-		Runners:   runnersCandidates(local, appDir, cfg),
+		Ledger:     filepath.Join(cfg, "ledger.json"),
+		Token:      filepath.Join(cfg, "server_token.json"),
+		Cloudflare: filepath.Join(cfg, "cloudflare_tunnel.json"),
+		Runners:    runnersCandidates(local, appDir, cfg),
 	}
 }
 
@@ -276,31 +280,117 @@ type LLMServer struct {
 	SlotsBusy     int        `json:"slots_busy"`
 	NCtx          int        `json:"n_ctx_per_slot"`
 	LastActiveAge int        `json:"last_active_age_s"`
+	DecodeTPS     float64    `json:"decode_tps"`
+	LastDecodeTPS float64    `json:"last_decode_tps"`
+	PrefillTPS    float64    `json:"prefill_tps"`
+	Phase         string     `json:"phase"`
+	Speculative   bool       `json:"speculative"`
+	CtxUsedTokens int        `json:"ctx_used_tokens"`
+	CacheHitPct   float64    `json:"cache_hit_pct"`
 	MCP           *MCPBridge `json:"mcp_bridge"`
 }
 
+type CloudflareStatus struct {
+	Enabled          bool   `json:"enabled"`
+	Configured       bool   `json:"configured"`
+	Running          bool   `json:"running"`
+	PID              int    `json:"pid"`
+	PublicURL        string `json:"public_url"`
+	DisableTailscale bool   `json:"disable_tailscale"`
+	APIKeyConfigured bool   `json:"api_key_configured"`
+	LLMAuthActive    *bool  `json:"llm_auth_active"`
+	Error            string `json:"error"`
+}
+
+// CloudflareConfig is stored per-user with 0600 permissions in Paths.Cloudflare.
+// Token and APIKey are never written to settings.json, logged, or rendered in the UI.
+type CloudflareConfig struct {
+	Enabled          bool   `json:"enabled"`
+	Token            string `json:"token"`
+	PublicURL        string `json:"public_url"`
+	DisableTailscale bool   `json:"disable_tailscale"`
+	APIKey           string `json:"api_key"`
+}
+
+func readCloudflareConfig(path string) CloudflareConfig {
+	cfg := CloudflareConfig{DisableTailscale: true}
+	if path == "" {
+		return cfg
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return cfg
+	}
+	_ = json.Unmarshal(b, &cfg)
+	cfg.Token = strings.TrimSpace(cfg.Token)
+	cfg.PublicURL = normalizeAccessURL(cfg.PublicURL)
+	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
+	return cfg
+}
+
+func writeCloudflareConfig(path string, cfg CloudflareConfig) error {
+	if path == "" {
+		return errors.New("cloudflare config path empty")
+	}
+	cfg.Token = strings.TrimSpace(cfg.Token)
+	cfg.PublicURL = normalizeAccessURL(cfg.PublicURL)
+	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	_ = os.Chmod(path, 0o600)
+	return nil
+}
+
+func normalizeAccessURL(raw string) string {
+	u := strings.TrimSpace(raw)
+	u = strings.TrimRight(u, "/")
+	u = strings.TrimSuffix(u, "/v1")
+	return strings.TrimRight(u, "/")
+}
+
+func generateAPIKey() string {
+	var buf [24]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return ""
+	}
+	return "sk-colab-" + base64.RawURLEncoding.EncodeToString(buf[:])
+}
+
 type Status struct {
-	ServerVersion  string     `json:"server_version"`
-	GPUName        string     `json:"gpu_name"`
-	VRAMUsed       float64    `json:"vram_used_gb"`
-	VRAMTotal      float64    `json:"vram_total_gb"`
-	RAMUsed        float64    `json:"ram_used_gb"`
-	RAMTotal       float64    `json:"ram_total_gb"`
-	DiskUsed       float64    `json:"disk_used_gb"`
-	DiskTotal      float64    `json:"disk_total_gb"`
-	Uptime         float64    `json:"uptime_seconds"`
-	SessionCU      float64    `json:"session_cu_used"`
-	Burn           float64    `json:"cu_burn_rate_per_hour"`
-	IdleTimeoutMin float64    `json:"idle_timeout_minutes"`
-	IdleRemaining  float64    `json:"idle_remaining_seconds"`
-	LoadedIDs      []string   `json:"loaded_model_ids"`
-	IsDownloading  bool       `json:"is_downloading"`
-	IsLoading      bool       `json:"is_loading_vram"`
-	TaskProgress   float64    `json:"task_progress"`
-	TaskMessage    string     `json:"task_message"`
-	Console        []string   `json:"console_lines"`
-	LLM            *LLMServer `json:"llm_server"`
-	ContextLength  float64    `json:"context_length"`
+	ServerVersion  string            `json:"server_version"`
+	GPUName        string            `json:"gpu_name"`
+	VRAMUsed       float64           `json:"vram_used_gb"`
+	VRAMTotal      float64           `json:"vram_total_gb"`
+	RAMUsed        float64           `json:"ram_used_gb"`
+	RAMTotal       float64           `json:"ram_total_gb"`
+	DiskUsed       float64           `json:"disk_used_gb"`
+	DiskTotal      float64           `json:"disk_total_gb"`
+	Uptime         float64           `json:"uptime_seconds"`
+	SessionCU      float64           `json:"session_cu_used"`
+	Burn           float64           `json:"cu_burn_rate_per_hour"`
+	IdleTimeoutMin float64           `json:"idle_timeout_minutes"`
+	IdleRemaining  float64           `json:"idle_remaining_seconds"`
+	LoadedIDs      []string          `json:"loaded_model_ids"`
+	IsDownloading  bool              `json:"is_downloading"`
+	IsLoading      bool              `json:"is_loading_vram"`
+	TaskProgress   float64           `json:"task_progress"`
+	TaskMessage    string            `json:"task_message"`
+	Console        []string          `json:"console_lines"`
+	LLM            *LLMServer        `json:"llm_server"`
+	Cloudflare     *CloudflareStatus `json:"cloudflare_tunnel"`
+	ContextLength  float64           `json:"context_length"`
 }
 
 // errUnauthorized is a 401 from the server: the control token is missing or belongs to an
@@ -435,6 +525,10 @@ func (b *Bridge) RunJSON(timeout time.Duration, args ...string) (map[string]any,
 // Stream runs a long subcommand (wake) and hands each output line to onLine. A wake
 // takes a few minutes at most; past the limit the process is killed.
 func (b *Bridge) Stream(onLine func(string), args ...string) error {
+	return b.StreamContext(context.Background(), onLine, args...)
+}
+
+func (b *Bridge) StreamContext(ctx context.Context, onLine func(string), args ...string) error {
 	cmd := b.cmd(b.p.Python, args...)
 	pr, pw := io.Pipe()
 	cmd.Stdout, cmd.Stderr = pw, pw
@@ -443,7 +537,16 @@ func (b *Bridge) Stream(onLine func(string), args ...string) error {
 	}
 	waited := make(chan error, 1)
 	go func() { waited <- cmd.Wait(); pw.Close() }()
-	timer := time.AfterFunc(15*time.Minute, func() { _ = cmd.Process.Kill() })
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = cmd.Process.Kill()
+		case <-stopWatch:
+		}
+	}()
+	timer := time.AfterFunc(2*time.Hour, func() { _ = cmd.Process.Kill() })
 	defer timer.Stop()
 	sc := bufio.NewScanner(pr)
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
@@ -453,9 +556,15 @@ func (b *Bridge) Stream(onLine func(string), args ...string) error {
 		}
 	}
 	if err := sc.Err(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return err
 	}
 	if err := <-waited; err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("bridge exited: %w", err)
 	}
 	return nil
@@ -708,11 +817,33 @@ func probeMCP(mcpURL string) (up bool, name, errText string) {
 	return true, id, ""
 }
 
-// Tailnet hosts must not go through a system HTTP proxy.
+// Tailnet and loopback hosts must not go through a system HTTP proxy; public HTTPS
+// endpoints (such as Cloudflare Tunnel) honor the environment proxy when configured.
 var tailnet = &http.Client{Timeout: 4 * time.Second, Transport: &http.Transport{Proxy: nil}}
+var publicProbe = &http.Client{Timeout: 5 * time.Second}
 
-func getJSON(u string, v any) error {
-	resp, err := tailnet.Get(u)
+func probeClientFor(u string) *http.Client {
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return tailnet
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if host == "" || host == "localhost" || strings.HasPrefix(host, "127.") ||
+		strings.HasPrefix(host, "100.") || strings.HasSuffix(host, ".ts.net") {
+		return tailnet
+	}
+	return publicProbe
+}
+
+func getJSONAuth(u, apiKey string, v any) error {
+	req, err := http.NewRequest("GET", u, nil)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(apiKey) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(apiKey))
+	}
+	resp, err := probeClientFor(u).Do(req)
 	if err != nil {
 		return err
 	}
@@ -724,6 +855,10 @@ func getJSON(u string, v any) error {
 }
 
 func probeLlama(base string) LlamaProbe {
+	return probeLlamaAuth(base, "")
+}
+
+func probeLlamaAuth(base, apiKey string) LlamaProbe {
 	var p LlamaProbe
 	base = strings.TrimRight(base, "/")
 	if base == "" {
@@ -731,13 +866,13 @@ func probeLlama(base string) LlamaProbe {
 		return p
 	}
 	var health map[string]any
-	if err := getJSON(base+"/health", &health); err != nil {
+	if err := getJSONAuth(base+"/health", "", &health); err != nil {
 		p.Err = shortErr(err)
 		return p
 	}
 	p.OK = true
-	// The model and the slots are independent round trips over the tailnet: ask both at
-	// once, so a probe costs one round trip after /health rather than two.
+	// The model and the slots are independent round trips: ask both at once, so a probe
+	// costs one round trip after /health rather than two.
 	var models struct {
 		Data []struct {
 			ID   string `json:"id"`
@@ -752,8 +887,8 @@ func probeLlama(base string) LlamaProbe {
 	var wg sync.WaitGroup
 	var modelsErr, slotsErr error
 	wg.Add(2)
-	go func() { defer wg.Done(); modelsErr = getJSON(base+"/v1/models", &models) }()
-	go func() { defer wg.Done(); slotsErr = getJSON(base+"/slots", &slots) }()
+	go func() { defer wg.Done(); modelsErr = getJSONAuth(base+"/v1/models", apiKey, &models) }()
+	go func() { defer wg.Done(); slotsErr = getJSONAuth(base+"/slots", apiKey, &slots) }()
 	wg.Wait()
 	if modelsErr == nil && len(models.Data) > 0 {
 		p.Alias, p.NCtx = models.Data[0].ID, models.Data[0].Meta.NCtx
@@ -914,16 +1049,16 @@ func magpieExe() string {
 // probeAccess checks each way in. The checks do not depend on one another (the tailnet
 // probe, the Magpie gateway CLI, the local MCP port), so they run together and a probe
 // takes as long as the slowest rather than their sum.
-func probeAccess(tsURL, mcpURL string) Access {
+func probeAccess(accessURL, mcpURL, apiKey string) Access {
 	a := Access{At: time.Now()}
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); a.Llama = probeLlama(tsURL) }()
+	go func() { defer wg.Done(); a.Llama = probeLlamaAuth(accessURL, apiKey) }()
 	go func() {
 		defer wg.Done()
 		a.MCPUp, a.MCPName, a.MCPErr = probeMCP(mcpURL)
 	}()
-	a.Magpie = findMagpie(tsURL)
+	a.Magpie = findMagpie(accessURL)
 	if !a.Magpie.Installed {
 		a.Magpie.Installed = magpieExe() != ""
 	}
