@@ -24,7 +24,8 @@ const grabStopped = "已停止抢机器"
 // grabRun is a grab that has no machine yet.
 type grabRun struct {
 	gpu      string
-	tries    int            // requests Colab refused so far
+	backend  string // "cli" | "api"
+	tries    int    // requests Colab refused so far
 	reason   string         // why it refused the last one
 	asked    time.Time      // when the request in flight set out, or the next will
 	stdin    io.WriteCloser // the bridge listens here for cancel
@@ -50,7 +51,7 @@ func (a *App) startGrab() {
 		return
 	}
 	a.wakeErr = ""
-	a.startWake(&grabRun{gpu: a.gpu, asked: a.now()})
+	a.startWake(&grabRun{gpu: a.gpu, backend: a.assignBackend, asked: a.now()})
 }
 
 // stopGrab asks the bridge to stop, which gives back a machine that comes at the last
@@ -117,7 +118,12 @@ func (a *App) grabbed() {
 }
 
 // grabTitle and grabLine are what the model card says of a grab; grabStatus is the top bar's.
-func (g *grabRun) grabTitle() string { return "正在抢 " + g.gpu }
+func (g *grabRun) grabTitle() string {
+	if g.backend == "api" {
+		return "正在通过 Colab API 抢 " + g.gpu
+	}
+	return "正在抢 " + g.gpu
+}
 
 func (g *grabRun) grabLine(now time.Time) string {
 	switch {

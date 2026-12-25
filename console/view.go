@@ -229,6 +229,8 @@ func (a *App) wakeOff() string {
 		return "正在查询 Colab 账号…"
 	case !a.acct.LoggedIn:
 		return "先登录 Google 账号"
+	case a.assignBackend == "api" && a.acct.Active == 0 && strings.TrimSpace(a.gcpProject.Get()) == "":
+		return "请先在「连接」页填写或检测 GCP Project ID"
 	}
 	return ""
 }

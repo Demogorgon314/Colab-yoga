@@ -562,7 +562,14 @@ def _release(endpoint: str) -> bool:
     try:
         state.client.unassign(endpoint)
     except Exception:
-        return False
+        _, proj = _resolve_assign_backend()
+        if not proj:
+            return False
+        try:
+            import colab_api
+            colab_api.delete_runtime(_oauth_access_token(), proj, endpoint)
+        except Exception:
+            return False
     _note(books.claim, "released", time.time(), endpoint, released=True)
     return True
 
@@ -842,12 +849,93 @@ class _Unheard:
             self._cancel.set()
 
 
-def _allocate_fresh_session(session_name: str, gpu_type: str, grab: threading.Event = None) -> SessionState:
+def _oauth_access_token() -> str:
+    """Valid Google OAuth2 access token from colab-cli's keyring session (already holds
+    the https://www.googleapis.com/auth/colaboratory and cloud-platform scopes)."""
+    creds = getattr(getattr(state.client, "session", None), "credentials", None)
+    if creds is None:
+        raise RuntimeError("未找到 Google 授权凭据，请先登录 Google 账号")
+    if not getattr(creds, "valid", False) or not getattr(creds, "token", ""):
+        from google.auth.transport.requests import Request as GoogleAuthRequest
+        creds.refresh(GoogleAuthRequest())
+    tok = str(getattr(creds, "token", "") or "").strip()
+    if not tok:
+        raise RuntimeError("Google 授权令牌为空，请重新登录 Google 账号")
+    return tok
+
+
+def _resolve_assign_backend(backend: str = "", gcp_project: str = "") -> tuple:
+    """Resolve (backend, gcp_project) from explicit CLI args, env, and settings.json."""
+    b = (backend or "").strip().lower()
+    if not b or b == "auto":
+        b = str(_setting("colabAssignBackend") or "cli").strip().lower()
+    if b not in ("cli", "api"):
+        b = "cli"
+    proj = (gcp_project or "").strip()
+    if not proj:
+        proj = str(os.environ.get("COLAB_YOGA_GCP_PROJECT") or _setting("colabGcpProject") or "").strip()
+    return b, proj
+
+
+def _allocate_fresh_session(
+    session_name: str,
+    gpu_type: str,
+    grab: threading.Event = None,
+    backend: str = "",
+    gcp_project: str = "",
+) -> SessionState:
     """A new instance, recorded under session_name. With grab, asks until there is one or the
     event is set."""
     accel = _resolve_gpu_accel(gpu_type)
-    shape = None if accel.value in SINGLE_SHAPE_GPUS else resolve_assign_shape(accel, high_mem=True)
+    use_backend, proj = _resolve_assign_backend(backend, gcp_project)
     gpu_desc = "G4 (RTX PRO 6000 · 96GB)" if accel == Accelerator.G4 else accel.value
+
+    if use_backend == "api":
+        import colab_api
+
+        print(f"WAKE_LOG: 🚀 正在通过 Colab API (MCP) 申请分配 {gpu_desc} 实例...", flush=True)
+        ledger_poll()  # the balance right before billing starts: this session's exact starting point
+
+        def _other_exists() -> bool:
+            _, assignments, synced = _safe_sync_sessions(with_status=True)
+            return bool(synced and assignments)
+
+        def _on_progress(ev: dict) -> None:
+            print("WAKE_GRAB: " + json.dumps(ev, ensure_ascii=False), flush=True)
+
+        def _on_hint(msg: str) -> None:
+            print(f"WAKE_LOG: 💡 {msg}", flush=True)
+
+        try:
+            info = colab_api.allocate_via_api(
+                _oauth_access_token,
+                proj,
+                accel.value,
+                grab=grab,
+                check_other_runtimes=_other_exists,
+                on_progress=_on_progress,
+                on_hint=_on_hint,
+            )
+        except colab_api.ColabApiGrabStopped as stop_err:
+            raise GrabStopped(str(stop_err)) from stop_err
+
+        endpoint = info["endpoint"]
+        s = SessionState(
+            name=session_name,
+            token=info["token"],
+            url=info["url"],
+            endpoint=endpoint,
+            token_expires_at=info["token_expires_at"],
+            variant=Variant.GPU.value,
+            accelerator=info["accelerator"] or accel.value,
+            machine_shape=info["machine_shape"],
+        )
+        state.store.add(s)
+        print(f"WAKE_LOG: ✅ 成功通过 Colab API 分配 {s.accelerator} 云端虚拟机！正在等待容器内核就绪...", flush=True)
+        _note(books.machine, endpoint, time.time(), gpu=s.accelerator, fresh=True, acct=_account_id())
+        return s
+
+    shape = None if accel.value in SINGLE_SHAPE_GPUS else resolve_assign_shape(accel, high_mem=True)
     print(f"WAKE_LOG: 🚀 正在向 Google Colab 申请分配 {gpu_desc} 实例...", flush=True)
     ledger_poll()  # the balance right before billing starts: this session's exact starting point
     res, shape = _assign(accel, shape) if grab is None else _grab(accel, shape, grab)
@@ -1123,6 +1211,15 @@ def _release_fresh_session(session: SessionState, stopped: bool = False) -> str:
             _note(books.claim, "", time.time(), session.endpoint, released=True)
             break
         except Exception as e:
+            _, proj = _resolve_assign_backend()
+            if proj:
+                try:
+                    import colab_api
+                    colab_api.delete_runtime(_oauth_access_token(), proj, session.endpoint)
+                    _note(books.claim, "", time.time(), session.endpoint, released=True)
+                    break
+                except Exception:
+                    pass
             if tries_left:
                 time.sleep(2.0)
                 continue
@@ -1181,7 +1278,8 @@ def cmd_wake(*args, **kwargs) -> bool:
 
 
 def _wake(gpu_type: str = "G4", server_py_path: str = None, app_py_path: str = None,
-             grab: threading.Event = None, load: str = "") -> bool:
+             grab: threading.Event = None, load: str = "",
+             backend: str = "", gcp_project: str = "") -> bool:
     """
     Wake/reuse Colab GPU VM, upload colab_yoga_server.py & runners, execute vm_boot.py.
     Returns True only when the server printed its WAKE_URL. An instance allocated by this
@@ -1285,7 +1383,11 @@ def _wake(gpu_type: str = "G4", server_py_path: str = None, app_py_path: str = N
                     return False
 
         if not target_session:
-            if grab is None:
+            if backend or gcp_project:
+                target_session = _allocate_fresh_session(
+                    session_name, gpu_type, grab, backend=backend, gcp_project=gcp_project
+                )
+            elif grab is None:
                 target_session = _allocate_fresh_session(session_name, gpu_type)
             else:
                 target_session = _allocate_fresh_session(session_name, gpu_type, grab)
@@ -2843,6 +2945,22 @@ def main(argv=None):
         action="store_true",
         help="With --grab: stop on a line saying cancel on stdin, or when stdin closes",
     )
+    p_wake.add_argument(
+        "--backend",
+        choices=["cli", "api", "auto"],
+        default="",
+        help="GPU allocation channel: cli (tun/m/assign) or api (colaboratory.googleapis.com v1beta)",
+    )
+    p_wake.add_argument(
+        "--gcp-project",
+        default="",
+        help="GCP quota project ID for --backend api (x-goog-user-project)",
+    )
+
+    p_api_st = sub.add_parser("colab_api_status", help="Check colaboratory.googleapis.com API readiness and GCP projects")
+    p_api_st.add_argument("--gcp-project", default="", help="GCP quota project ID to check")
+    p_api_en = sub.add_parser("colab_api_enable", help="Enable colaboratory.googleapis.com on the GCP project")
+    p_api_en.add_argument("--gcp-project", default="", help="GCP quota project ID to enable the API on")
 
     sub.add_parser("stop_all")
     sub.add_parser("discover_url")
@@ -2880,10 +2998,18 @@ def main(argv=None):
         # Only wake reports failure through its exit code; the JSON commands always exit 0
         # and carry ok/error in their output, which is what the console parses.
         kw = {"server_py_path": args.server_py, "app_py_path": args.app_py, "load": args.load.strip()}
+        if args.backend:
+            kw["backend"] = args.backend
+        if args.gcp_project:
+            kw["gcp_project"] = args.gcp_project.strip()
         if args.grab:
             kw["grab"] = _cancel_from_stdin() if args.stdin_cancel else threading.Event()
             sys.stdout = _Unheard(sys.stdout, kw["grab"])
         return 0 if cmd_wake(args.gpu, **kw) else 1
+    elif args.cmd == "colab_api_status":
+        print(json.dumps(cmd_colab_api_status(args.gcp_project), ensure_ascii=False), flush=True)
+    elif args.cmd == "colab_api_enable":
+        print(json.dumps(cmd_colab_api_enable(args.gcp_project), ensure_ascii=False), flush=True)
     elif args.cmd == "stop_all":
         cmd_stop_all()
     elif args.cmd == "discover_url":
@@ -2910,6 +3036,51 @@ def main(argv=None):
         print(json.dumps({"ok": True, "keeper": ensure_keeper()}), flush=True)
     elif args.cmd == "push_runners":
         print(json.dumps(cmd_push_runners(), ensure_ascii=False), flush=True)
+
+
+def cmd_colab_api_status(gcp_project: str = "") -> dict:
+    """Check whether colaboratory.googleapis.com is enabled on a GCP quota project and list
+    eligible GPU runtime specs for the signed-in Google account."""
+    try:
+        logged_in = _has_valid_token()
+    except AuthUnavailableError as err:
+        return {"ok": False, "error": str(err)}
+    if not logged_in:
+        return {"ok": False, "error": "尚未登录 Google 账号"}
+    try:
+        import colab_api
+        _, proj = _resolve_assign_backend("api", gcp_project)
+        return colab_api.check_api_ready(_oauth_access_token(), proj)
+    except Exception as e:
+        return {"ok": False, "error": _reason(e)}
+
+
+def cmd_colab_api_enable(gcp_project: str = "") -> dict:
+    """Enable colaboratory.googleapis.com on the user's GCP quota project via Service Usage API."""
+    try:
+        logged_in = _has_valid_token()
+    except AuthUnavailableError as err:
+        return {"ok": False, "error": str(err)}
+    if not logged_in:
+        return {"ok": False, "error": "尚未登录 Google 账号"}
+    _, proj = _resolve_assign_backend("api", gcp_project)
+    if not proj:
+        return {"ok": False, "error": "请先填写 GCP Project ID"}
+    try:
+        import colab_api
+        tok = _oauth_access_token()
+        colab_api.enable_colab_api(tok, proj)
+        res = colab_api.check_api_ready(tok, proj)
+        res["enabled_now"] = bool(res.get("ok"))
+        return res
+    except Exception as e:
+        import colab_api
+        return {
+            "ok": False,
+            "project": proj,
+            "error": colab_api.human_error(e, proj),
+            "console_url": colab_api.ENABLE_CONSOLE_URL.format(project=proj),
+        }
 
 
 def run_cli(argv=None):

@@ -73,6 +73,15 @@ type App struct {
 	pushedAt               time.Time // when that was last tried
 	add                    *addModel
 	gpu                    string
+	assignBackend          string             // "cli" (tun/m/assign) | "api" (colaboratory.googleapis.com v1beta / MCP)
+	gcpProject             *ui.Signal[string] // GCP quota project ID for Colab API channel
+	apiChecking            bool
+	apiEnabling            bool
+	apiReady               bool
+	apiReason              string
+	apiErr                 string
+	apiGPUs                []string
+	apiConsoleURL          string
 	idleMin                int
 	themeName              string // "dark" | "light"
 	ctxK                   int
@@ -182,6 +191,7 @@ func newApp(p Paths) *App {
 		page: "dashboard", now: time.Now, rev: ui.NewSignal(0), clocks: make(map[int]func() bool), navWidth: ui.NewSignal(float32(280)),
 		tsURL: ui.NewSignal(""), mcpURL: ui.NewSignal(""), mcpRoot: ui.NewSignal(""),
 		cfURL: ui.NewSignal(""), cfTokenDraft: ui.NewSignal(""), cfAPIKeyDraft: ui.NewSignal(""),
+		gcpProject: ui.NewSignal(""),
 		urlDraft: ui.NewSignal(""), authCode: ui.NewSignal(""), pickOpen: ui.NewSignal(false),
 		askRelease: ui.NewSignal(false), askSwitch: ui.NewSignal(false),
 		askUnload: ui.NewSignal(false), askLogout: ui.NewSignal(false), add: newAddModel(),
@@ -209,6 +219,11 @@ func newApp(p Paths) *App {
 	}
 	a.mcpRoot.Set(root)
 	a.gpu = str(m, "wakeGPUChoiceV2", "G4")
+	a.assignBackend = str(m, "colabAssignBackend", "cli")
+	if a.assignBackend != "api" {
+		a.assignBackend = "cli"
+	}
+	a.gcpProject.Set(str(m, "colabGcpProject", ""))
 	a.idleMin = int(num(m, "idleTimeoutMinutes", 30))
 	if !slices.Contains(idleChoices, a.idleMin) {
 		a.idleMin = 30 // 0 was "off", which now belongs to one machine
@@ -1182,6 +1197,102 @@ func (a *App) gotMachine(line string) {
 func (a *App) setGPU(g string) {
 	a.gpu = g
 	_ = a.set.Set(map[string]any{"wakeGPUChoiceV2": g})
+}
+
+func (a *App) setAssignBackend(mode string) {
+	if mode != "api" {
+		mode = "cli"
+	}
+	if a.assignBackend == mode {
+		return
+	}
+	a.assignBackend = mode
+	_ = a.set.Set(map[string]any{"colabAssignBackend": mode})
+	if mode == "api" && !a.apiReady && !a.apiChecking && a.acct.LoggedIn {
+		a.checkColabAPI()
+	}
+}
+
+func (a *App) saveGcpProject() {
+	proj := strings.TrimSpace(a.gcpProject.Peek())
+	a.gcpProject.Set(proj)
+	_ = a.set.Set(map[string]any{"colabGcpProject": proj})
+	a.checkColabAPI()
+}
+
+func (a *App) checkColabAPI() {
+	if a.apiChecking || a.apiEnabling || a.disableBackground {
+		return
+	}
+	proj := strings.TrimSpace(a.gcpProject.Peek())
+	a.apiChecking = true
+	a.apiErr = ""
+	a.once("colab-api-check", func() {
+		args := []string{"colab_api_status"}
+		if proj != "" {
+			args = append(args, "--gcp-project", proj)
+		}
+		m, err := a.bridge.RunJSON(20*time.Second, args...)
+		a.apply(func() {
+			a.apiChecking = false
+			if err != nil {
+				a.apiReady = false
+				a.apiErr = "检测 Colab API 失败：" + shortErr(err)
+				return
+			}
+			a.applyColabAPIResult(m)
+		})
+	})
+}
+
+func (a *App) enableColabAPI() {
+	if a.apiEnabling || a.apiChecking || a.disableBackground {
+		return
+	}
+	proj := strings.TrimSpace(a.gcpProject.Peek())
+	if proj == "" {
+		a.flash("请先填写或检测 GCP Project ID")
+		return
+	}
+	_ = a.set.Set(map[string]any{"colabGcpProject": proj})
+	a.apiEnabling = true
+	a.apiErr = ""
+	a.once("colab-api-enable", func() {
+		m, err := a.bridge.RunJSON(45*time.Second, "colab_api_enable", "--gcp-project", proj)
+		a.apply(func() {
+			a.apiEnabling = false
+			if err != nil {
+				a.apiReady = false
+				a.apiErr = "启用 Colab API 失败：" + shortErr(err)
+				a.flash(a.apiErr)
+				return
+			}
+			a.applyColabAPIResult(m)
+			if a.apiReady {
+				a.flash("已在 " + proj + " 启用 Colab API，现在可以直接唤醒或抢卡")
+			} else if a.apiErr != "" {
+				a.flash(a.apiErr)
+			}
+		})
+	})
+}
+
+func (a *App) applyColabAPIResult(m map[string]any) {
+	a.apiChecking, a.apiEnabling = false, false
+	if p := str(m, "project", ""); p != "" && strings.TrimSpace(a.gcpProject.Peek()) == "" {
+		a.gcpProject.Set(p)
+		_ = a.set.Set(map[string]any{"colabGcpProject": p})
+	}
+	a.apiConsoleURL = str(m, "console_url", "")
+	a.apiReason = str(m, "reason", "")
+	a.apiGPUs = strSlice(m, "eligible_gpus")
+	ok, _ := m["ok"].(bool)
+	a.apiReady = ok
+	if ok {
+		a.apiErr = ""
+	} else {
+		a.apiErr = str(m, "error", "Colab API 尚未就绪")
+	}
 }
 
 func (a *App) setTheme(name string) {

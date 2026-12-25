@@ -48,6 +48,13 @@ var gpuOptions = []option{
 	{"T4", "16 GB · ~1.1–1.3"},
 }
 
+var (
+	assignBackendOptions = []option{
+		{"Colab CLI", "tun/m/assign"},
+		{"Colab API (MCP)", "v1beta/runtimes"},
+	}
+)
+
 var idleChoices = []int{15, 30, 60}
 
 // connectionPage is what is set up now and then: the runtime, where its server is, when
@@ -129,6 +136,85 @@ func (a *App) runtimeCard() {
 				func(i int) { a.setGPU(gpuChoices[i]) })
 			words(a.follow(func() string { return gpuChoiceFor(a.gpu).label() }), 13, pal.Text2)
 			words("参考费率会随账号、规格和时间变化，以运行后的算力账单为准；可用显存略低于标称容量。", 12, pal.Text3)
+		})
+		ui.Column().Style(s.Gap(8)).Children(func() {
+			words("申请通道", 12, pal.Text3)
+			a.choice("申请通道", assignBackendOptions, func() int {
+				if a.assignBackend == "api" {
+					return 1
+				}
+				return 0
+			}, func(i int) {
+				if i == 1 {
+					a.setAssignBackend("api")
+				} else {
+					a.setAssignBackend("cli")
+				}
+			})
+			ui.Show(a.follow(func() bool { return a.assignBackend == "api" }), func() {
+				ui.Column().Style(s.Gap(8)).Children(func() {
+					words("GCP 配额项目（x-goog-user-project，与 Colab 远端 MCP 相同通道，复用当前 Google 授权）", 12, pal.Text3)
+					ui.Row().Style(s.Gap(8)).Children(func() {
+						ui.TextInput(a.gcpProject).Placeholder("留空点「检测」自动查找你名下的 GCP 项目").
+							OnSubmit(a.on(a.saveGcpProject)).
+							Style(field, s.Grow(1), s.Shrink(1), s.MinWidth(160)).Label("GCP Project ID")
+						a.button(a.follow(func() string {
+							if a.apiChecking {
+								return "检测中…"
+							}
+							return "检测"
+						}), button{off: func() string {
+							if a.apiChecking || a.apiEnabling {
+								return "正在处理中…"
+							}
+							if !a.acct.LoggedIn {
+								return "先登录 Google 账号"
+							}
+							return ""
+						}, do: a.saveGcpProject})
+					})
+					apiState := func() (s.Color, string) {
+						switch {
+						case a.apiEnabling:
+							return pal.Warning, "正在为该项目启用 colaboratory.googleapis.com…"
+						case a.apiChecking:
+							return pal.Warning, "正在检测 Colab API 可用性…"
+						case a.apiReady:
+							if len(a.apiGPUs) > 0 {
+								return pal.Success, "Colab API 已就绪 · 可用 GPU：" + strings.Join(a.apiGPUs, ", ")
+							}
+							return pal.Success, "Colab API 已就绪"
+						case a.apiErr != "":
+							return pal.Warning, a.apiErr
+						}
+						return pal.Muted, "点击「检测」自动识别你账号下的 GCP 项目并检查 Colab API 状态"
+					}
+					ui.Row().Style(s.Gap(8)).Children(func() {
+						a.statusDot(func() s.Color { col, _ := apiState(); return col }, 7, func() bool { return a.apiChecking || a.apiEnabling })
+						words(a.follow(func() string { _, text := apiState(); return text }), 12, pal.Text2, s.Pretty(true)).ContentTransition(crossfade)
+					})
+					ui.Show(a.follow(func() bool { return !a.apiReady && (a.apiReason == "SERVICE_DISABLED" || a.apiConsoleURL != "") }), func() {
+						ui.Row().Style(s.Gap(8), s.Wrap(true)).Children(func() {
+							ui.Show(a.follow(func() bool { return a.apiReason == "SERVICE_DISABLED" && strings.TrimSpace(a.gcpProject.Get()) != "" }), func() {
+								a.button(a.follow(func() string {
+									if a.apiEnabling {
+										return "启用中…"
+									}
+									return "一键启用 Colab API"
+								}), button{look: is(ink), off: func() string {
+									if a.apiEnabling || a.apiChecking {
+										return "正在处理中…"
+									}
+									return ""
+								}, do: a.enableColabAPI})
+							})
+							ui.Show(a.follow(func() bool { return a.apiConsoleURL != "" }), func() {
+								a.button("打开 GCP 控制台", button{do: func() { a.openURL(a.apiConsoleURL) }})
+							})
+						})
+					})
+				})
+			})
 		})
 		a.wakeLoadChoice()
 		ui.Row().Style(s.Gap(8), s.Wrap(true)).Children(func() {

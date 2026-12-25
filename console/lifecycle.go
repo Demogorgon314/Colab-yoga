@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -125,6 +126,12 @@ func (a *App) wakeArgs(gpu string, grab bool) []string {
 	args := []string{"wake", "--gpu", gpu}
 	if grab {
 		args = append(args, "--grab", "--stdin-cancel")
+	}
+	if a.assignBackend == "api" {
+		args = append(args, "--backend", "api")
+		if proj := strings.TrimSpace(a.gcpProject.Peek()); proj != "" {
+			args = append(args, "--gcp-project", proj)
+		}
 	}
 	if a.wakeLoadLast && a.acct.Active == 0 && !a.connected && !a.redeploying {
 		if m := a.modelByID(a.lastModel); m != nil {

@@ -1121,3 +1121,54 @@ func TestLiveThroughputAndConcurrencyRenderOnDashboard(t *testing.T) {
 		}
 	}
 }
+
+func TestColabAPIChannelSettingsAndWakeArgs(t *testing.T) {
+	a := fakeApp(t)
+	stateIdle(a)
+	if a.assignBackend != "cli" {
+		t.Fatalf("default assignBackend = %q, want cli", a.assignBackend)
+	}
+	a.setAssignBackend("api")
+	if a.assignBackend != "api" || str(a.set.Load(), "colabAssignBackend", "") != "api" {
+		t.Fatalf("assignBackend not persisted: %q", a.assignBackend)
+	}
+	if off := a.wakeOff(); !strings.Contains(off, "GCP Project ID") {
+		t.Fatalf("wakeOff must require GCP Project ID in api mode: got %q", off)
+	}
+	a.gcpProject.Set("my-gcp-proj")
+	a.saveGcpProject()
+	if off := a.wakeOff(); off != "" {
+		t.Fatalf("wakeOff with GCP Project ID set should be empty, got %q", off)
+	}
+	args := a.wakeArgs("G4", true)
+	joined := strings.Join(args, " ")
+	for _, want := range []string{"--grab", "--stdin-cancel", "--backend api", "--gcp-project my-gcp-proj"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("wakeArgs %q missing %q", joined, want)
+		}
+	}
+
+	a.apiReason = "SERVICE_DISABLED"
+	a.apiErr = "GCP 项目 my-gcp-proj 尚未启用 Colab API"
+	a.apiConsoleURL = "https://console.cloud.google.com/apis/library/colaboratory.googleapis.com?project=my-gcp-proj"
+	a.page = "connection"
+	tt := show(t, a, 1280, 1000)
+	tt.Advance(2 * time.Second)
+	tt.Frame()
+	for _, want := range []string{"申请通道", "Colab API (MCP)", "一键启用 Colab API", "打开 GCP 控制台"} {
+		if !hasTextPart(tt, want) {
+			t.Errorf("connection page missing %q; texts %q", want, tt.Texts())
+		}
+	}
+
+	a.applyColabAPIResult(map[string]any{
+		"ok":            true,
+		"project":       "my-gcp-proj",
+		"eligible_gpus": []any{"G4", "A100"},
+	})
+	a.changed()
+	tt.Frame()
+	if !hasTextPart(tt, "Colab API 已就绪 · 可用 GPU：G4, A100") {
+		t.Errorf("connection page did not update to ready state; texts %q", tt.Texts())
+	}
+}
