@@ -188,6 +188,69 @@ class CreateAndGrabTests(unittest.TestCase):
         self.assertEqual(len(added), 1)
         self.assertIn("Colab API", out.getvalue())
 
+    def test_resource_exhausted_code_9_has_friendly_message_and_grab_reason(self) -> None:
+        err = colab_api.ColabApiError(
+            "CreateAssignment: generic::resource_exhausted: assignWithRetry: after 1 retries: context deadline exceeded",
+            grpc_code=9,
+        )
+        msg = colab_api.human_error(err, "my-proj", "G4")
+        self.assertIn("暂时没有空闲的 G4", msg)
+        self.assertEqual(colab_api.classify_grab_error(err), ("Colab 暂时没有空闲机器", None))
+
+    def test_grab_stop_waits_for_in_flight_lro_and_gives_clean_stop_message(self) -> None:
+        cancel = threading.Event()
+        wait_calls = []
+
+        def fake_req(method, url, token, *, project="", body=None, timeout=20.0):
+            if url.endswith("/v1beta/runtimespecs"):
+                return {"runtimeSpecs": _sample_specs()}
+            if url.endswith("/v1beta/runtimes"):
+                return {"runtimes": []}
+            if method == "POST" and "/v1beta/runtimes?" in url:
+                return {"name": "operations/op-inflight", "done": False}
+            if method == "GET" and ":wait" in url:
+                wait_calls.append(1)
+                if len(wait_calls) == 1:
+                    cancel.set()  # user clicks Stop while LRO is still running on Google's side
+                    return {"name": "operations/op-inflight", "done": False}
+                return {
+                    "name": "operations/op-inflight",
+                    "done": True,
+                    "error": {"code": 9, "message": "CreateAssignment: generic::resource_exhausted: deadline exceeded"},
+                }
+            raise AssertionError(f"unexpected call: {method} {url}")
+
+        with mock.patch.object(colab_api, "_request_json", side_effect=fake_req), \
+             mock.patch.object(colab_api, "GRAB_EVERY_S", 0.0):
+            with self.assertRaises(colab_api.ColabApiGrabStopped) as ctx:
+                colab_api.allocate_via_api(lambda: "tok", "my-proj", "G4", grab=cancel)
+        self.assertEqual(len(wait_calls), 2)
+        self.assertEqual(str(ctx.exception), "已停止抢机器")
+
+    def test_grab_stop_warns_only_when_reconciliation_actually_fails(self) -> None:
+        cancel = threading.Event()
+        list_calls = []
+
+        def fake_req(method, url, token, *, project="", body=None, timeout=20.0):
+            if url.endswith("/v1beta/runtimespecs"):
+                return {"runtimeSpecs": _sample_specs()}
+            if url.endswith("/v1beta/runtimes"):
+                list_calls.append(1)
+                if len(list_calls) == 1:
+                    return {"runtimes": []}
+                raise OSError("network down")
+            if method == "POST" and "/v1beta/runtimes?" in url:
+                cancel.set()
+                raise TimeoutError("timed out")
+            raise AssertionError(url)
+
+        with mock.patch.object(colab_api, "_request_json", side_effect=fake_req), \
+             mock.patch.object(colab_api.time, "sleep", lambda _: None), \
+             mock.patch.object(colab_api, "GRAB_EVERY_S", 0.0):
+            with self.assertRaises(colab_api.ColabApiGrabStopped) as ctx:
+                colab_api.allocate_via_api(lambda: "tok", "my-proj", "G4", grab=cancel)
+        self.assertIn("查不到有没有开出机器", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

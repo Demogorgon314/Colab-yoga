@@ -149,9 +149,10 @@ def _request_json(
         raise _parse_http_error(e) from e
 
 
-def human_error(err: Exception, project: str = "") -> str:
+def human_error(err: Exception, project: str = "", gpu_type: str = "") -> str:
     """Turn a ColabApiError or transport error into a concise Chinese explanation."""
     if isinstance(err, ColabApiError):
+        msg_low = (str(err) + " " + err.reason + " " + err.status_text).lower()
         if err.reason == "SERVICE_DISABLED" or "SERVICE_DISABLED" in err.raw_body or "has not been used in project" in str(err):
             proj = project or "所选项目"
             return (
@@ -165,6 +166,13 @@ def human_error(err: Exception, project: str = "") -> str:
             return "Google 授权已失效，请重新登录 Google 账号"
         if err.http_status == 403 or err.grpc_code == _GRPC_PERMISSION_DENIED:
             return f"Colab API 拒绝访问（403）：{str(err)[:160]}"
+        if (
+            err.grpc_code in (_GRPC_RESOURCE_EXHAUSTED, _GRPC_FAILED_PRECONDITION, _GRPC_UNAVAILABLE, _GRPC_DEADLINE_EXCEEDED)
+            and any(w in msg_low for w in ("resource_exhausted", "capacity", "stockout", "unavailable", "no backend"))
+            and not any(w in msg_low for w in ("rate_limit", "too many requests", "quota exceeded for quota metric"))
+        ):
+            target = f"的 {gpu_type.strip().upper()}" if gpu_type.strip() else "机器"
+            return f"Colab 暂时没有空闲{target}，稍后再试、使用「一直抢」或换其他 GPU"
         code = err.http_status or err.grpc_code or ""
         return f"Colab API 错误 ({code})：{str(err)[:180]}"
     return str(err)[:180] or type(err).__name__
@@ -184,15 +192,17 @@ def classify_grab_error(err: Exception) -> Optional[Tuple[str, Optional[float]]]
         if err.http_status == 429 or "rate_limit" in msg_low or "too many requests" in msg_low:
             return "请求太频繁，放慢一些", err.retry_after_s if err.retry_after_s is not None else 0.0
         if err.http_status in (500, 502, 503, 504):
-            return "Colab API 暂时没有空闲机器", None
+            return "Colab 暂时没有空闲机器", None
         if err.grpc_code in (_GRPC_UNAVAILABLE, _GRPC_DEADLINE_EXCEEDED, _GRPC_INTERNAL):
-            return "Colab API 暂时没有空闲机器", None
+            return "Colab 暂时没有空闲机器", None
         if err.grpc_code == _GRPC_RESOURCE_EXHAUSTED:
             if any(w in msg_low for w in ("rate", "per minute", "too many requests", "quota exceeded for quota metric")):
                 return "请求太频繁，放慢一些", err.retry_after_s if err.retry_after_s is not None else 0.0
-            return "Colab API 暂时没有空闲机器", None
+            return "Colab 暂时没有空闲机器", None
         if err.grpc_code == _GRPC_FAILED_PRECONDITION:
-            if any(w in msg_low for w in ("capacity", "unavailable", "stockout", "busy", "too many", "limit", "exhausted", "try again")):
+            if any(w in msg_low for w in ("resource_exhausted", "capacity", "stockout", "unavailable", "no backend")):
+                return "Colab 暂时没有空闲机器", None
+            if any(w in msg_low for w in ("busy", "too many", "limit", "exhausted", "try again")):
                 return "Colab API 暂时不给分配", None
             return None
         if err.http_status == 400 or err.grpc_code == _GRPC_INVALID_ARGUMENT:
@@ -439,11 +449,12 @@ def _wait_operation(
     timeout_s: float,
     cancel: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
+    """Wait for an already-submitted LRO to finish within timeout_s. Even if cancel is set
+    mid-flight, finish waiting for this single operation so we know for certain whether
+    Colab granted a machine (which wake will immediately release on cancel)."""
     deadline = time.monotonic() + max(5.0, float(timeout_s))
     use_wait_endpoint = True
     while not op.get("done"):
-        if cancel is not None and cancel.is_set():
-            raise TimeoutError("cancelled while waiting for operation")
         rem = deadline - time.monotonic()
         if rem <= 0:
             raise TimeoutError(f"Colab API operation timed out after {timeout_s:.0f}s")
@@ -463,11 +474,7 @@ def _wait_operation(
                 else:
                     raise
         # Fallback: poll GET /v1beta/{op.name}
-        if cancel is not None:
-            if cancel.wait(min(2.0, rem)):
-                raise TimeoutError("cancelled while polling operation")
-        else:
-            time.sleep(min(2.0, rem))
+        time.sleep(min(2.0, rem))
         url = f"{COLAB_API_BASE}/v1beta/{op_name}"
         op = _request_json("GET", url, get_token(), project=project, timeout=15.0)
 
@@ -505,7 +512,9 @@ def _find_new_runtime(
     project: str,
     before_endpoints: set,
     gpu_type: str,
-) -> Optional[Dict[str, Any]]:
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """Return (new_runtime_info, checked_ok). checked_ok is True whenever list_runtimes
+    answered cleanly, so callers distinguish 'confirmed no runtime' from 'network down'."""
     want = gpu_type.strip().upper()
     for tries_left in (2, 1, 0):
         try:
@@ -514,12 +523,12 @@ def _find_new_runtime(
                 info = runtime_to_info(rt)
                 if info["endpoint"] and info["endpoint"] not in before_endpoints:
                     if not want or info["accelerator"] == want:
-                        return info
-            return None
+                        return info, True
+            return None, True
         except Exception:
             if tries_left:
                 time.sleep(2.0)
-    return None
+    return None, False
 
 
 def allocate_via_api(
@@ -553,7 +562,7 @@ def allocate_via_api(
             if spec.get("shape") == "SHAPE_HIGHMEM" and _is_shape_invalid(err):
                 spec = {**spec, "shape": "SHAPE_STANDARD"}
                 return create_runtime_once(get_token, proj, spec, str(uuid.uuid4()), timeout_s=60.0)
-            raise RuntimeError(human_error(err, proj)) from err
+            raise RuntimeError(human_error(err, proj, gpu_type)) from err
 
     # Snapshot existing runtimes before grabbing so reconciliation only claims what we created.
     before_endpoints: set = set()
@@ -571,10 +580,10 @@ def allocate_via_api(
     req_id = str(uuid.uuid4())
 
     def finish(why: Exception) -> Dict[str, Any]:
-        found = _find_new_runtime(get_token, proj, before_endpoints, gpu_type)
+        found, checked_ok = _find_new_runtime(get_token, proj, before_endpoints, gpu_type)
         if found is not None:
             return found
-        if lost:
+        if lost and not checked_ok:
             raise ColabApiGrabStopped(
                 f"{why}。最后一次申请没收到回音，现在也查不到有没有开出机器：联网后请看账单，有实例在计费就点「释放」"
             )
@@ -594,13 +603,15 @@ def allocate_via_api(
                 continue
             refusal = classify_grab_error(err)
             if refusal is None:
-                return finish(RuntimeError(human_error(err, proj)))
+                return finish(RuntimeError(human_error(err, proj, gpu_type)))
             lost = _is_uncertain_transport(err)
             if lost:
                 # Reconcile immediately after an uncertain timeout/network drop.
-                found = _find_new_runtime(get_token, proj, before_endpoints, gpu_type)
+                found, checked_ok = _find_new_runtime(get_token, proj, before_endpoints, gpu_type)
                 if found is not None:
                     return found
+                if checked_ok:
+                    lost = False
 
         why, slow_down = refusal
         now = time.monotonic()
