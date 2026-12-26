@@ -465,10 +465,15 @@ func (a *App) defaultPick() string {
 	return ""
 }
 
-// chatSlot holds the third step: open the chat with the model that serves.
+// chatSlot holds the third step: open the chat (or ComfyUI WebUI) with the model that serves.
 func (a *App) chatSlot() {
 	online := func() bool { _, _, on := a.servedModel(); return on }
-	a.button("打开网页对话", button{
+	a.button(a.follow(func() string {
+		if a.servedEngine() == "comfyui" {
+			return "打开 ComfyUI"
+		}
+		return "打开网页对话"
+	}), button{
 		look: func() look {
 			if online() {
 				return ink

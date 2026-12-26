@@ -1172,3 +1172,23 @@ func TestColabAPIChannelSettingsAndWakeArgs(t *testing.T) {
 		t.Errorf("connection page did not update to ready state; texts %q", tt.Texts())
 	}
 }
+
+func TestComfyUIEngineShowsWebUIAndServiceAPI(t *testing.T) {
+	a := fakeApp(t)
+	a.catalog = append(a.catalog, Model{
+		ID: "video-workflow", Engine: "comfyui", Name: "Video Workflow (ComfyUI)",
+		Alias: "Video-Workflow-Comfy", SizeGB: 41.4, MinVRAMGB: 78.1, Tags: []string{"ComfyUI", "768p"},
+	})
+	a.status.LLM = &LLMServer{Online: true, State: modelReady, Alias: "Video-Workflow-Comfy", ModelID: "video-workflow", SlotsTotal: 1}
+	a.access.Llama = LlamaProbe{OK: true, Alias: "Video-Workflow-Comfy", SlotsTotal: 1}
+	tt := show(t, a, 1440, 1200)
+	tt.Advance(2 * time.Second)
+	for _, want := range []string{"打开 ComfyUI", "ComfyUI 网页", "工作流与媒体 API"} {
+		if !hasTextPart(tt, want) {
+			t.Errorf("comfyui dashboard missing %q; texts=%q", want, tt.Texts())
+		}
+	}
+	if w := wayInNamed(t, a, "Magpie"); w.state != "idle" {
+		t.Errorf("Magpie should stay idle for comfyui engine: %+v", w)
+	}
+}

@@ -451,8 +451,10 @@ func (a *App) servedRows() {
 				out = append(out, fmt.Sprintf("%.1f GB", m.SizeGB))
 			}
 		}
-		if n := a.ctxTokens(); n > 0 {
-			out = append(out, formatCtxLabel(n))
+		if m == nil || m.Engine != "comfyui" {
+			if n := a.ctxTokens(); n > 0 {
+				out = append(out, formatCtxLabel(n))
+			}
 		}
 		if a.reporting() && a.status.LLM != nil && a.status.LLM.Online {
 			if a.status.LLM.Speculative {
@@ -889,13 +891,29 @@ func (a *App) copyAPIKey(modelID string) {
 	a.copy(key, "已复制 API Key")
 }
 
+func (a *App) servedEngine() string {
+	id, _, online := a.servedModel()
+	if !online {
+		return ""
+	}
+	if m := a.modelByID(id); m != nil {
+		return m.Engine
+	}
+	return ""
+}
+
 func (a *App) waysIn() []wayIn {
 	acc := a.access
 	isCF := a.accessMode == "cloudflare"
+	isComfy := a.servedEngine() == "comfyui"
 	ts := a.activeAccessURLTracked()
 	api := ""
 	if ts != "" {
-		api = ts + "/v1"
+		if isComfy {
+			api = ts
+		} else {
+			api = ts + "/v1"
+		}
 	}
 	checking := acc.At.IsZero()
 	down := fmt.Sprintf("不通（%s）：云端没有模型在跑，或这台电脑没连上 Tailscale。", acc.Llama.Err)
@@ -905,7 +923,11 @@ func (a *App) waysIn() []wayIn {
 	curID, alias, _ := a.servedModel()
 	hasKey := a.hasRunnerAPIKey(curID)
 
-	web := wayIn{title: "网页对话", value: ts, actions: []action{{"打开", a.openWeb}, {"复制", func() { a.copy(ts, "已复制网页地址") }}}}
+	webTitle, apiTitle := "网页对话", "OpenAI 兼容 API"
+	if isComfy {
+		webTitle, apiTitle = "ComfyUI 网页", "工作流与媒体 API"
+	}
+	web := wayIn{title: webTitle, value: ts, actions: []action{{"打开", a.openWeb}, {"复制", func() { a.copy(ts, "已复制网页地址") }}}}
 	apiActions := []action{
 		{"复制地址", func() { a.copy(api, "已复制 API 地址") }},
 		{"复制模型名", func() { a.copy(alias, "已复制模型名") }},
@@ -913,7 +935,7 @@ func (a *App) waysIn() []wayIn {
 	if hasKey {
 		apiActions = append(apiActions, action{"复制 API Key", func() { a.copyAPIKey(curID) }})
 	}
-	apiW := wayIn{title: "OpenAI 兼容 API", value: api, actions: apiActions}
+	apiW := wayIn{title: apiTitle, value: api, actions: apiActions}
 	switch {
 	case ts == "":
 		if isCF {
@@ -938,6 +960,9 @@ func (a *App) waysIn() []wayIn {
 		case unauthPublic:
 			web.state, web.note = "warn", "公网已暴露但当前模型未开启 API Key 鉴权！请先在「连接」页配置 API Key 后重新加载模型。"
 			apiW.state, apiW.note = "warn", "模型名 "+alias+"；当前未开启公网 API Key 鉴权，建议在「连接」页生成 Key 并重新加载模型。"
+		case isComfy:
+			web.state, web.note = "ok", "打开 ComfyUI 原生界面（首次公网访问输入 API Key 即可解锁）。"
+			apiW.state, apiW.note = "ok", "同时支持 /v2/video_generation 异步 API 与原生 ComfyUI /prompt 接口。"
 		case isCF && hasKey:
 			web.state, web.note = "ok", "已通过 Cloudflare Tunnel 暴露公网 HTTPS；首次对话需在右上角设置中填入 API Key（右侧 OpenAI 卡片可一键复制）。"
 			apiW.state, apiW.note = "ok", "模型名 "+alias+"；经 Cloudflare Tunnel 访问，已启用 API Key（不明文显示，点下方按钮一键复制）。"
@@ -960,6 +985,8 @@ func (a *App) waysIn() []wayIn {
 	}
 	mag := wayIn{title: "Magpie", value: model, actions: []action{{"复制模型名", func() { a.copy(model, "已复制 Magpie 模型名") }}}}
 	switch {
+	case isComfy:
+		mag.state, mag.note = "idle", "当前为 ComfyUI 工作流服务，不走 Magpie LLM 网关。"
 	case checking:
 		mag.state, mag.note = "idle", "检测中…"
 	case mg.ProviderID == "" && !mg.Installed:
@@ -1037,13 +1064,12 @@ func (a *App) wayRow(i int, w func() wayIn) {
 				}
 				return pal.Muted
 			}, 8)
-			first := ui.Untrack(w) // its title and its buttons never change
 			// The addresses of the left column line up; a path on the right needs the room.
 			titleWidth := float32(0)
 			if i%2 == 0 {
 				titleWidth = 124
 			}
-			words(first.title, 14, pal.Text, s.FontWeight(650), s.NoWrap(true), s.MinWidth(titleWidth)).Tooltip(func() string {
+			words(func() string { return w().title }, 14, pal.Text, s.FontWeight(650), s.NoWrap(true), s.MinWidth(titleWidth)).Tooltip(func() string {
 				if w().state == "ok" {
 					return w().note
 				}

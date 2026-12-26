@@ -2812,6 +2812,27 @@ class SlotsThroughputTests(unittest.TestCase):
             self.assertEqual(st_idle["decode_tps"], 0.0)
             self.assertAlmostEqual(st_idle["last_decode_tps"], 180.0, places=1)
 
+    def test_pgid_gateway_auth_and_comfy_8188_process_detection(self) -> None:
+        self.assertTrue(srv._is_llm_8081(["/content/comfy-venv/bin/python", "/content/ComfyUI/main.py", "--port", "8188"]))
+        self.assertFalse(srv._is_llm_8081(["/usr/bin/python", "other.py", "--port", "9000"]))
+        with tempfile.TemporaryDirectory() as td:
+            pgid_path = os.path.join(td, "pgid")
+            proc_dir = os.path.join(td, "proc")
+            pdir = os.path.join(proc_dir, "777")
+            os.makedirs(pdir)
+            with open(pgid_path, "w", encoding="utf-8") as f:
+                f.write("777")
+            with open(os.path.join(pdir, "stat"), "w", encoding="utf-8") as f:
+                f.write("777 (python) S 1 777 777 0 -1\n")
+            with open(os.path.join(pdir, "cmdline"), "wb") as f:
+                f.write(b"/content/comfy-venv/bin/python\x00gateway.py\x00")
+            with open(os.path.join(pdir, "environ"), "wb") as f:
+                f.write(b"PATH=/usr/bin\x00LLAMA_API_KEY=sk-gw-123\x00")
+            with mock.patch.object(srv, "PROC_DIR", proc_dir), \
+                 mock.patch.object(srv, "LLM_PGID_FILE", pgid_path), \
+                 mock.patch.object(srv.os, "getpgrp", return_value=111, create=True):
+                self.assertIs(srv._llama_8081_has_auth(), True)
+
 
 if __name__ == "__main__":
     unittest.main()

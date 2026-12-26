@@ -804,9 +804,12 @@ def _llm_8081_pgid() -> int:
 
 
 def _is_llm_8081(argv: List[str]) -> bool:
+    if not argv:
+        return False
     name = os.path.basename(argv[0])
     return ((name == "llama-server" and "8081" in argv) or (name == "strata" and "--pack" in argv)
-            or ("8081" in argv and any(arg.endswith("serve/server.py") for arg in argv)))
+            or ("8081" in argv and any(arg.endswith("serve/server.py") for arg in argv))
+            or ("8188" in argv and any(arg.endswith("ComfyUI/main.py") or arg == "main.py" for arg in argv)))
 
 
 def _llm_8081_pids() -> List[int]:
@@ -1559,10 +1562,12 @@ def _llama_8081_request(url: str) -> Any:
 
 
 def _llama_8081_has_auth() -> Optional[bool]:
-    """True when the live llama-server :8081 process has an API key configured, False when
-    it runs without one, None when not found or /proc is unavailable."""
+    """True when the live :8081 inference/gateway process has an API key configured, False
+    when it runs without one, None when not found or /proc is unavailable."""
     if not os.path.isdir(PROC_DIR):
         return None
+    pgid = _llm_8081_pgid()
+    found_any = False
     try:
         for name in os.listdir(PROC_DIR):
             if not name.isdigit():
@@ -1572,8 +1577,18 @@ def _llama_8081_has_auth() -> Optional[bool]:
                     raw_cmd = f.read()
             except OSError:
                 continue
-            if b"llama-server" not in raw_cmd or b"8081" not in raw_cmd:
+            in_group = False
+            if pgid:
+                try:
+                    with open(f"{PROC_DIR}/{name}/stat", "r", encoding="utf-8", errors="replace") as f:
+                        state, _, group = f.read().rpartition(")")[2].split()[:3]
+                    in_group = state not in ("Z", "X") and int(group) == pgid
+                except (OSError, ValueError):
+                    in_group = False
+            is_llama = b"llama-server" in raw_cmd and b"8081" in raw_cmd
+            if not (is_llama or in_group):
                 continue
+            found_any = True
             parts = [p.decode("utf-8", errors="replace") for p in raw_cmd.split(b"\x00") if p]
             if any(p in ("--api-key", "--api-key-file") or p.startswith("--api-key=") or p.startswith("--api-key-file=") for p in parts):
                 return True
@@ -1585,10 +1600,11 @@ def _llama_8081_has_auth() -> Optional[bool]:
                         return True
             except OSError:
                 pass
-            return False
+            if is_llama:
+                return False
     except OSError:
         return None
-    return None
+    return False if found_any else None
 
 
 def _pid_is_cloudflared(pid: int) -> bool:
@@ -2117,15 +2133,18 @@ def _run_kernel_llm_boot(target_id: str, hf_token: str = "") -> Tuple[bool, str]
             env["HF_TOKEN"] = hf_token.strip()
         disable_ts = bool(cf_cfg["enabled"] and cf_cfg["disable_tailscale"])
         cf_api_key = cf_cfg["api_key"] if cf_cfg["enabled"] else ""
+        cf_public_url = cf_cfg["public_url"] if cf_cfg["enabled"] else ""
         if disable_ts:
             env["COLAB_YOGA_DISABLE_TAILSCALE"] = "1"
         if cf_api_key:
             env["LLAMA_API_KEY"] = cf_api_key
+        if cf_public_url:
+            env["COLAB_YOGA_PUBLIC_URL"] = cf_public_url
         runner_code = _prepare_runner_code(
             info["code"],
             disable_tailscale=disable_ts,
             has_env_api_key=bool(cf_api_key),
-            public_url=cf_cfg["public_url"] if cf_cfg["enabled"] else "",
+            public_url=cf_public_url,
         )
         with _RUNNER_LOCK:
             if _RUNNER["cancelled"]:
