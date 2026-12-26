@@ -2742,6 +2742,8 @@ class CloudflareTunnelTests(unittest.TestCase):
                 srv.save_cloudflare_config(enabled=True, token="cf-secret-tok", public_url="https://llm.example.com")
                 ok = srv._ensure_cloudflare_tunnel()
                 self.assertTrue(ok)
+                self.assertIn("--protocol", captured["cmd"])
+                self.assertIn("http2", captured["cmd"])
                 self.assertNotIn("cf-secret-tok", " ".join(captured["cmd"]))
                 self.assertEqual(captured["env"].get("TUNNEL_TOKEN"), "cf-secret-tok")
                 self.assertEqual(srv._read_cloudflared_pid(), 42424)

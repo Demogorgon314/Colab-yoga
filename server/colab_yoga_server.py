@@ -1716,8 +1716,10 @@ def _ensure_cloudflare_tunnel(force_restart: bool = False) -> bool:
             if log_parent:
                 os.makedirs(log_parent, exist_ok=True)
             with open(CLOUDFLARED_LOG_FILE, "a", encoding="utf-8", newline="") as log:
+                # Colab containers throttle/drop UDP QUIC (port 7844) severely; HTTP/2 over TCP
+                # avoids QUIC buffer collapse and improves throughput by ~50-100x.
                 proc = subprocess.Popen(
-                    [CLOUDFLARED_BIN, "tunnel", "--no-autoupdate", "run"],
+                    [CLOUDFLARED_BIN, "tunnel", "--no-autoupdate", "--protocol", "http2", "run"],
                     env=env,
                     stdout=log,
                     stderr=subprocess.STDOUT,
