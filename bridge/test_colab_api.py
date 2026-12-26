@@ -188,6 +188,46 @@ class CreateAndGrabTests(unittest.TestCase):
         self.assertEqual(len(added), 1)
         self.assertIn("Colab API", out.getvalue())
 
+    def test_bridge_allocate_fresh_session_canonicalizes_v1beta_runtime_id(self) -> None:
+        added = []
+        proxy = types.SimpleNamespace(
+            token="tun-tok-999",
+            url="https://r-uuid-123.colab.googleusercontent.com",
+            expires_at=lambda: None,
+        )
+        listed = types.SimpleNamespace(
+            endpoint="gpu-g4-s-asso1c0-abc123",
+            accelerator=types.SimpleNamespace(value="G4"),
+            machine_shape=None,
+            runtime_proxy_info=proxy,
+        )
+        calls = [0]
+
+        def list_assignments():
+            calls[0] += 1
+            return [] if calls[0] == 1 else [listed]
+
+        fake_state = types.SimpleNamespace(
+            store=types.SimpleNamespace(add=added.append),
+            client=types.SimpleNamespace(
+                list_assignments=list_assignments,
+                session=types.SimpleNamespace(credentials=types.SimpleNamespace(valid=True, token="tok")),
+            ),
+        )
+        fake_info = colab_api.runtime_to_info(_sample_runtime("r-uuid-123"))
+        out = io.StringIO()
+        with mock.patch.object(cb, "state", fake_state), \
+             mock.patch.object(cb, "ledger_poll", lambda: None), \
+             mock.patch.object(cb, "_note", lambda *a, **kw: None), \
+             mock.patch.object(cb, "_account_id", lambda: "acct"), \
+             mock.patch.object(colab_api, "allocate_via_api", return_value=fake_info), \
+             mock.patch.object(sys, "stdout", out):
+            sess = cb._allocate_fresh_session("easycolab", "G4", backend="api", gcp_project="my-proj")
+        self.assertEqual(sess.endpoint, "gpu-g4-s-asso1c0-abc123")
+        self.assertEqual(sess.token, "tun-tok-999")
+        self.assertEqual(len(added), 1)
+        self.assertEqual(added[0].endpoint, "gpu-g4-s-asso1c0-abc123")
+
     def test_resource_exhausted_code_9_has_friendly_message_and_grab_reason(self) -> None:
         err = colab_api.ColabApiError(
             "CreateAssignment: generic::resource_exhausted: assignWithRetry: after 1 retries: context deadline exceeded",

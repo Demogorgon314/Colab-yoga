@@ -348,6 +348,25 @@ class KeeperTests(Case):
             self.run_keeper()
         self.assertEqual(self.revived, [])
 
+    def test_keeper_adopts_live_assignment_when_local_sessions_pruned(self) -> None:
+        self.keep(HOLD)
+        self.gone_at = NOW + 300
+        self.vm = lambda t: {"app_alive": True, "idle_remaining": -1, "idle_timeout": 0, "idle_seconds": 5}
+        proxy = types.SimpleNamespace(token="t-adopt", url="https://vm1.colab.googleusercontent.com", expires_at=lambda: None)
+        stored = []
+        cb.state.store.add = stored.append
+
+        def sync_empty_local(with_status=False):
+            live = [] if self.now >= self.gone_at else [types.SimpleNamespace(endpoint="vm1", runtime_proxy_info=proxy)]
+            return {}, live, True
+
+        with mock.patch.object(cb, "_safe_sync_sessions", sync_empty_local):
+            st = self.run_keeper()
+        self.assertGreaterEqual(st["beats"], 5)
+        self.assertEqual(st["endpoint"], "vm1")
+        self.assertEqual(st["exit_reason"], "no_assignment")
+        self.assertEqual([s.endpoint for s in stored], ["vm1"])
+
 
 class HistoryTests(Case):
     """What a keeper leaves in history.json, with the ledger read for real."""

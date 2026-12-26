@@ -877,6 +877,62 @@ def _resolve_assign_backend(backend: str = "", gcp_project: str = "") -> tuple:
     return b, proj
 
 
+def _session_from_assignment(a, name: str = "easycolab"):
+    """Build a SessionState from a live Colab assignment."""
+    accel = getattr(getattr(a, "accelerator", None), "value", "") or str(getattr(a, "accelerator", "") or "")
+    shape_obj = getattr(a, "machine_shape", None)
+    shape_name = Shape.HIGH_RAM.name if shape_obj == Shape.HIGH_RAM else Shape.STANDARD.name
+    variant_obj = getattr(a, "variant", None)
+    variant_val = getattr(variant_obj, "value", None) or Variant.GPU.value
+    proxy = a.runtime_proxy_info
+    return SessionState(
+        name=name,
+        token=proxy.token,
+        url=proxy.url,
+        endpoint=a.endpoint,
+        token_expires_at=proxy.expires_at(),
+        variant=variant_val,
+        accelerator=accel,
+        machine_shape=shape_name,
+    )
+
+
+def _resolve_api_assignment(info: dict, before_eps: set, want_accel: str, *, quick: bool = False):
+    """Map a v1beta/runtimes Runtime (endpoint 'r-...') to its canonical Colab tun/m assignment
+    ('gpu-...') so sessions.json, keep.json, books, TFE keep-alive, and the keeper all share one
+    endpoint ID. Returns the matching assignment or None when unavailable."""
+    list_fn = getattr(getattr(state, "client", None), "list_assignments", None)
+    if not callable(list_fn):
+        return None
+    target_url = str(info.get("url") or "").strip().rstrip("/")
+    want = (want_accel or "").strip().upper()
+    waits = (0.0,) if quick else (0.0, 1.0, 1.5)
+    for delay in waits:
+        if delay:
+            time.sleep(delay)
+        try:
+            assignments = list_fn() or []
+        except Exception:
+            continue
+        if target_url:
+            for a in assignments:
+                proxy = getattr(a, "runtime_proxy_info", None)
+                a_url = str(getattr(proxy, "url", "") or "").strip().rstrip("/")
+                if a_url and a_url == target_url and getattr(a, "endpoint", ""):
+                    return a
+        fresh = [a for a in assignments if getattr(a, "endpoint", "") and a.endpoint not in before_eps]
+        if want:
+            by_acc = [
+                a for a in fresh
+                if (getattr(getattr(a, "accelerator", None), "value", "") or str(getattr(a, "accelerator", "") or "")).upper() == want
+            ]
+            if len(by_acc) == 1:
+                return by_acc[0]
+        if len(fresh) == 1:
+            return fresh[0]
+    return None
+
+
 def _allocate_fresh_session(
     session_name: str,
     gpu_type: str,
@@ -895,6 +951,13 @@ def _allocate_fresh_session(
 
         print(f"WAKE_LOG: 🚀 正在通过 Colab API (MCP) 申请分配 {gpu_desc} 实例...", flush=True)
         ledger_poll()  # the balance right before billing starts: this session's exact starting point
+        before_eps = set()
+        list_fn = getattr(getattr(state, "client", None), "list_assignments", None)
+        if callable(list_fn):
+            try:
+                before_eps = {a.endpoint for a in (list_fn() or []) if getattr(a, "endpoint", "")}
+            except Exception:
+                before_eps = set()
 
         def _other_exists() -> bool:
             _, assignments, synced = _safe_sync_sessions(with_status=True)
@@ -920,14 +983,33 @@ def _allocate_fresh_session(
             raise GrabStopped(str(stop_err)) from stop_err
 
         endpoint = info["endpoint"]
+        token = info["token"]
+        url = info["url"]
+        exp = info["token_expires_at"]
+        want_acc = info["accelerator"] or accel.value
+        matched = _resolve_api_assignment(
+            info,
+            before_eps,
+            want_acc,
+            quick=bool(grab is not None and grab.is_set()),
+        )
+        if matched is not None:
+            endpoint = matched.endpoint
+            proxy = getattr(matched, "runtime_proxy_info", None)
+            if proxy is not None:
+                token = getattr(proxy, "token", "") or token
+                url = getattr(proxy, "url", "") or url
+                exp_fn = getattr(proxy, "expires_at", None)
+                if callable(exp_fn):
+                    exp = exp_fn() or exp
         s = SessionState(
             name=session_name,
-            token=info["token"],
-            url=info["url"],
+            token=token,
+            url=url,
             endpoint=endpoint,
-            token_expires_at=info["token_expires_at"],
+            token_expires_at=exp,
             variant=Variant.GPU.value,
-            accelerator=info["accelerator"] or accel.value,
+            accelerator=want_acc,
             machine_shape=info["machine_shape"],
         )
         state.store.add(s)
@@ -2428,6 +2510,8 @@ def cmd_keeper():
                         (s for s in local.values() if s.endpoint in ep_map),
                         key=lambda s: 0 if s.name == "easycolab" else 1,
                     )
+                    if not live and assigns:
+                        live = [_session_from_assignment(assigns[0])]
                     if not live:
                         st["exit_reason"] = "no_assignment"
                         break
@@ -2890,6 +2974,8 @@ def cmd_push_runners() -> dict:
             return {"ok": False, "error": "现在查不到 Colab 实例。"}
         by_endpoint = {a.endpoint: a for a in assignments}
         session = next((s for s in sessions.values() if s.endpoint in by_endpoint), None)
+        if session is None and assignments:
+            session = _session_from_assignment(assignments[0])
         if session is None:
             return {"ok": True, "state": "idle"}
         proxy = by_endpoint[session.endpoint].runtime_proxy_info
