@@ -902,10 +902,103 @@ func (a *App) servedEngine() string {
 	return ""
 }
 
+func (a *App) apiDocMarkdown(baseURL, alias, engine string) string {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		base = "<YOUR_SERVICE_URL>"
+	}
+	model := strings.TrimSpace(alias)
+	if model == "" {
+		model = "<MODEL_ID>"
+	}
+	if engine == "comfyui" {
+		return fmt.Sprintf(`# ComfyUI & 视频生成 API 文档
+
+- **服务地址**：`+"`%s`"+`
+- **模型标识**：`+"`%s`"+`
+- **鉴权方式**：`+"`Authorization: Bearer <YOUR_API_KEY>`"+`
+- **ComfyUI 网页端**：`+"`%s/`"+`（公网首次访问输入 API Key 解锁）
+- **在线文档**：`+"`%s/api-docs`"+`（Swagger：`+"`%s/docs`"+`）
+
+## 1. 异步视频生成 API（v2 兼容）
+
+### 创建任务 `+"`POST /v2/video_generation`"+`
+
+`+"```bash"+`
+curl -sS -X POST "%s/v2/video_generation" \
+  -H "Authorization: Bearer <YOUR_API_KEY>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "%s",
+    "content": [
+      {"type": "text", "text": "镜头缓慢推进，人物自然微笑并转头看向镜头"},
+      {"type": "image_url", "image_url": "https://example.com/first.png", "role": "first_frame"},
+      {"type": "image_url", "image_url": "https://example.com/last.png", "role": "last_frame"}
+    ],
+    "duration": 5,
+    "resolution": "768P",
+    "ratio": "1:1"
+  }'
+`+"```"+`
+
+### 查询任务 `+"`GET /v2/query/video_generation/{task_id}`"+`
+
+`+"```bash"+`
+curl -sS "%s/v2/query/video_generation/<task_id>" \
+  -H "Authorization: Bearer <YOUR_API_KEY>"
+`+"```"+`
+
+状态流转：`+"`queued` → `processing` → `succeeded` / `failed`"+`。完成后直接下载 `+"`task.content.url`"+`（签名直链，无需鉴权 Header）。
+
+### 列出近期任务 `+"`GET /v2/query/video_generation`"+`
+
+`+"```bash"+`
+curl -sS "%s/v2/query/video_generation?page_num=1&page_size=20" \
+  -H "Authorization: Bearer <YOUR_API_KEY>"
+`+"```"+`
+
+## 2. ComfyUI 原生工作流透传
+
+同端口透传至内部 `+"`127.0.0.1:8188`"+`（同样支持 `+"`/comfy/...`"+` 前缀）：
+- `+"`GET /system_stats`"+` / `+"`GET /object_info`"+`
+- `+"`POST /upload/image`"+` / `+"`POST /prompt`"+`
+- `+"`GET /queue`"+` / `+"`GET /history/{prompt_id}`"+` / `+"`GET /view`"+`
+- `+"`WS /ws?clientId=...`"+`
+`, base, model, base, base, base, base, model, base, base)
+	}
+	return fmt.Sprintf(`# OpenAI 兼容 API 文档
+
+- **Base URL**：`+"`%s/v1`"+`
+- **模型名**：`+"`%s`"+`
+- **鉴权方式**：`+"`Authorization: Bearer <YOUR_API_KEY>`"+`
+
+## 对话补全 `+"`POST /v1/chat/completions`"+`
+
+`+"```bash"+`
+curl -sS -X POST "%s/v1/chat/completions" \
+  -H "Authorization: Bearer <YOUR_API_KEY>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "%s",
+    "messages": [{"role": "user", "content": "Hello"}],
+    "stream": true
+  }'
+`+"```"+`
+
+## 模型列表 `+"`GET /v1/models`"+`
+
+`+"```bash"+`
+curl -sS "%s/v1/models" \
+  -H "Authorization: Bearer <YOUR_API_KEY>"
+`+"```"+`
+`, base, model, base, model, base)
+}
+
 func (a *App) waysIn() []wayIn {
 	acc := a.access
 	isCF := a.accessMode == "cloudflare"
-	isComfy := a.servedEngine() == "comfyui"
+	engine := a.servedEngine()
+	isComfy := engine == "comfyui"
 	ts := a.activeAccessURLTracked()
 	api := ""
 	if ts != "" {
@@ -934,6 +1027,12 @@ func (a *App) waysIn() []wayIn {
 	}
 	if hasKey {
 		apiActions = append(apiActions, action{"复制 API Key", func() { a.copyAPIKey(curID) }})
+	}
+	apiActions = append(apiActions, action{"复制文档", func() {
+		a.copy(a.apiDocMarkdown(ts, alias, engine), "已复制 Markdown API 文档（不含 API Key）")
+	}})
+	if isComfy && ts != "" {
+		apiActions = append(apiActions, action{"在线文档", func() { a.openURL(ts + "/api-docs") }})
 	}
 	apiW := wayIn{title: apiTitle, value: api, actions: apiActions}
 	switch {

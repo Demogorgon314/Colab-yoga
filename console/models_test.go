@@ -1183,10 +1183,16 @@ func TestComfyUIEngineShowsWebUIAndServiceAPI(t *testing.T) {
 	a.access.Llama = LlamaProbe{OK: true, Alias: "Video-Workflow-Comfy", SlotsTotal: 1}
 	tt := show(t, a, 1440, 1200)
 	tt.Advance(2 * time.Second)
-	for _, want := range []string{"打开 ComfyUI", "ComfyUI 网页", "工作流与媒体 API"} {
+	for _, want := range []string{"打开 ComfyUI", "ComfyUI 网页", "工作流与媒体 API", "复制文档", "在线文档"} {
 		if !hasTextPart(tt, want) {
 			t.Errorf("comfyui dashboard missing %q; texts=%q", want, tt.Texts())
 		}
+	}
+	if err := tt.Click("复制文档"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(a.clip, "/v2/video_generation") || !strings.Contains(a.clip, "Video-Workflow-Comfy") || !strings.Contains(a.clip, "<YOUR_API_KEY>") {
+		t.Errorf("copied comfyui markdown doc missing expected fields: %q", a.clip)
 	}
 	if w := wayInNamed(t, a, "Magpie"); w.state != "idle" {
 		t.Errorf("Magpie should stay idle for comfyui engine: %+v", w)
