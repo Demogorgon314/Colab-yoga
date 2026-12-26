@@ -49,7 +49,7 @@ func (a *App) bindShortcuts() {
 		}
 	}))
 	ui.Shortcut(0, ui.KeyEscape, a.on(func() {
-		if a.logsOpen && !a.pickOpen.Peek() && !a.askRelease.Peek() && !a.askSwitch.Peek() && !a.askUnload.Peek() && !a.askLogout.Peek() {
+		if a.logsOpen && !a.pickOpen.Peek() && !a.askRelease.Peek() && !a.askSwitch.Peek() && !a.askUnload.Peek() && !a.askCancelLoad.Peek() && !a.askLogout.Peek() {
 			a.logsOpen = false
 		}
 	}))
@@ -101,10 +101,10 @@ func (a *App) console() {
 	})
 }
 
-// loadingModel reports a model being downloaded or loaded on :8081.
+// loadingModel reports a model being downloaded, loaded, or cancelled on :8081.
 func (a *App) loadingModel() bool {
 	st := a.status
-	return a.switching != "" || (a.connected && st != nil && st.loading())
+	return a.switching != "" || a.cancellingLoad || (a.connected && st != nil && st.loading())
 }
 
 // busy reports a job in flight, the only time the status lights pulse.
@@ -306,11 +306,14 @@ func (a *App) loadSlot() {
 		switch step {
 		case loading:
 			a.busyButton(func() string {
+				if a.cancellingLoad && a.switching == "" {
+					return "取消中…"
+				}
 				if st := a.status; st != nil && a.connected && st.TaskProgress > 0 {
 					return fmt.Sprintf("装载中 %.0f%%", clamp01(st.TaskProgress)*100)
 				}
 				return "装载中…"
-			}, wide)
+			}, wide).Tooltip("正在装载模型；可在下方「当前模型」卡取消装载，或直接在左栏切换其他模型")
 		case done:
 			doneStep("已加载", wide).Tooltip(a.follow(func() string {
 				id, name, _ := a.servedModel()
@@ -496,19 +499,19 @@ func (a *App) chatSlot() {
 	})
 }
 
-// modelMenu lists the model library; choosing a model asks before it replaces what runs.
+// modelMenu lists the model library; choosing a model asks before it replaces what runs or loads.
 func (a *App) modelMenu(menu *ui.Menu) {
 	cur, _, online := a.servedModel()
 	for _, m := range a.catalog {
 		mm := m
-		serving := online && mm.ID == cur
+		active := (online && mm.ID == cur) || (a.switching != "" && mm.ID == a.switching)
 		short := a.modelVRAMOff(&mm)
 		label := modelLabel(&mm)
 		if short != "" {
 			label += " · 显存不足"
 		}
-		menu.Item(label).Checked(serving).Disabled(short != "").OnClick(a.on(func() {
-			if !serving {
+		menu.Item(label).Checked(active).Disabled(short != "").OnClick(a.on(func() {
+			if !active {
 				a.switchTarget = mm.ID
 				a.askSwitch.Set(true)
 			}
@@ -1160,7 +1163,7 @@ func (a *App) modelRow(gKey string, m Model, name string, solo bool) {
 // modelLoad is the button of a model that does not run, and the question it asks.
 func (a *App) modelLoad(m Model) {
 	verb := func() string {
-		if _, _, online := a.servedModel(); online {
+		if _, _, online := a.servedModel(); online || a.loadingModel() {
 			return "切换"
 		}
 		return "加载"
@@ -1176,8 +1179,8 @@ func (a *App) modelLoad(m Model) {
 		switch {
 		case !a.connected:
 			return "先唤醒实例"
-		case a.loadingModel():
-			return "另一个模型正在装载"
+		case a.cancellingLoad:
+			return "正在取消当前装载…"
 		default:
 			return a.modelVRAMOff(&m)
 		}
@@ -1280,10 +1283,10 @@ func (a *App) dialogs() {
 	a.quitDialog()
 	ui.AlertDialog(a.askRelease, "释放全部 Colab 实例？", "会立即停止扣费；云端的模型、网页对话、Magpie 和 MCP 都会断开。",
 		ui.AlertButton{Label: "取消"}, ui.AlertButton{Label: "释放", OnClick: a.on(a.release)})
-	// With nothing serving there is nothing to switch from: it is a first load.
-	ui.DynamicOn(a.follow(func() bool { _, _, online := a.servedModel(); return online }), func(online bool) {
+	// With nothing serving or loading there is nothing to replace: it is a first load.
+	ui.DynamicOn(a.follow(func() bool { _, _, online := a.servedModel(); return online || a.loadingModel() }), func(replacing bool) {
 		title, yes := "加载 ", "加载"
-		if online {
+		if replacing {
 			title, yes = "切换到 ", "切换"
 		}
 		ui.AlertDialog(a.askSwitch, a.follow(func() string { return title + a.modelName(a.switchTarget) + "？" }), a.follow(a.switchCost),
@@ -1293,6 +1296,12 @@ func (a *App) dialogs() {
 
 // switchCost says what loading another model costs: what stops, and how long it takes.
 func (a *App) switchCost() string {
+	if a.loadingModel() {
+		if a.switching != "" {
+			return "云端正在装载 " + a.modelName(a.switching) + "，切换会先中断当前装载并清理未下完的文件。新模型下载并装载要几分钟。"
+		}
+		return "云端正在装载模型，切换会先中断当前装载并清理未下完的文件。新模型下载并装载要几分钟。"
+	}
 	id, cur, _ := a.servedModel()
 	if m := a.modelByID(id); m != nil {
 		cur = m.Name

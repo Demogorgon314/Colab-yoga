@@ -220,3 +220,178 @@ func TestWakeLoadLast(t *testing.T) {
 		t.Fatal("opt-out must persist")
 	}
 }
+
+func TestCancelLoadAsksAndStopsWithoutFalseFailure(t *testing.T) {
+	var mu sync.Mutex
+	var unloadBodies []map[string]any
+	unloadStarted, releaseUnload := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/unload_model":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			unloadBodies = append(unloadBodies, body)
+			mu.Unlock()
+			close(unloadStarted)
+			<-releaseUnload
+			fmt.Fprint(w, `{"is_downloading":false,"is_loading_vram":false,"task_message":"已停止 :8081 上的推理服务，显存已释放。","llm_server":{"state":"off","online":false}}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	a := fakeApp(t)
+	stateLoading(a)
+	a.serverURL, a.serial = server.URL, &sync.Mutex{}
+	tt := show(t, a, 1440, 900)
+	tt.Advance(2 * time.Second)
+	for _, want := range []string{"取消装载", "换个模型 ▾"} {
+		if _, ok := tt.Find(want); !ok {
+			t.Fatalf("loading card lacks %q; texts %q", want, tt.Texts())
+		}
+	}
+	if err := tt.Click("取消装载"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !a.askCancelLoad.Peek() || a.cancellingLoad || !hasTextPart(tt, "确认取消") || !hasTextPart(tt, "GPU 仍在计费") {
+		t.Fatalf("cancel must ask first: ask=%v cancelling=%v texts=%q", a.askCancelLoad.Peek(), a.cancellingLoad, tt.Texts())
+	}
+
+	a.disableBackground = false
+	if err := tt.Click("确认取消"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-unloadStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing /api/unload_model request")
+	}
+	// A status poll arriving after the server cancelled but before /api/unload_model returns must not report a load failure.
+	a.onMain(func() {
+		a.applyStatus(&Status{LLM: &LLMServer{State: modelOff}})
+	})
+	close(releaseUnload)
+	awaitConsole(t, a, func() bool { return !a.cancellingLoad && !a.loadingModel() })
+	if a.logsAlert {
+		t.Errorf("cancelling a load must not raise a failure alert: logs=%q", a.logs)
+	}
+	for _, line := range a.logs {
+		if strings.Contains(line, "加载失败") {
+			t.Errorf("unexpected load failure notification in logs: %q", line)
+		}
+	}
+	if !strings.Contains(a.toast, "已取消装载") {
+		t.Errorf("toast=%q, want cancellation confirmation", a.toast)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(unloadBodies) != 1 || unloadBodies[0]["model_id"] != "" {
+		t.Errorf("unload requests=%v, want one with empty model_id", unloadBodies)
+	}
+}
+
+func TestCancelLoadWhileServerStillStopping(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/unload_model" {
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+		fmt.Fprint(w, `{"is_downloading":false,"is_loading_vram":true,"task_message":"正在停止装载，还没有停下来；停下来之后才能加载别的模型。","llm_server":{"state":"starting","online":false}}`)
+	}))
+	defer server.Close()
+
+	a := fakeApp(t)
+	stateLoading(a)
+	a.serverURL, a.disableBackground, a.serial = server.URL, false, &sync.Mutex{}
+	a.onMain(a.cancelLoad)
+	awaitConsole(t, a, func() bool { return !a.cancellingLoad })
+	if !a.loadingModel() || a.switching != "" {
+		t.Errorf("still stopping: loading=%v switching=%q", a.loadingModel(), a.switching)
+	}
+	if !strings.Contains(a.toast, "仍在停止") {
+		t.Errorf("toast=%q, want still-stopping hint", a.toast)
+	}
+}
+
+func TestInterruptSwitchFromRailUnloadsThenLoadsNextModel(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+	var loadedID string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		calls = append(calls, r.URL.Path)
+		if r.URL.Path == "/api/load_model" {
+			loadedID, _ = body["model_id"].(string)
+		}
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/api/unload_model":
+			fmt.Fprint(w, `{"is_downloading":false,"is_loading_vram":false,"task_message":"已停止 :8081 上的推理服务，显存已释放。","llm_server":{"state":"off","online":false}}`)
+		case "/api/load_model":
+			fmt.Fprint(w, `{"is_downloading":true,"is_loading_vram":true,"task_message":"准备装载模型...","llm_server":{"state":"starting","online":false}}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	a := fakeApp(t)
+	stateLoading(a) // currently loading qwen38-huihui-v2
+	a.serverURL, a.serial = server.URL, &sync.Mutex{}
+	tt := show(t, a, 1440, 900)
+	tt.Advance(2 * time.Second)
+
+	if err := tt.Click("切换到 " + a.modelName("gemma4-31b")); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !hasTextPart(tt, "确认切换") || !hasTextPart(tt, "会先中断当前装载") {
+		t.Fatalf("interrupt switch must warn before confirming; texts=%q", tt.Texts())
+	}
+
+	a.disableBackground = false
+	if err := tt.Click("确认切换"); err != nil {
+		t.Fatal(err)
+	}
+	awaitConsole(t, a, func() bool { return !a.cancellingLoad && !a.asking && a.switching == "gemma4-31b" })
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(calls, []string{"/api/unload_model", "/api/load_model"}) {
+		t.Fatalf("call order=%v, want [/api/unload_model /api/load_model]", calls)
+	}
+	if loadedID != "gemma4-31b" || a.lastModel != "gemma4-31b" || a.logsAlert {
+		t.Errorf("loadedID=%q lastModel=%q logsAlert=%v logs=%q", loadedID, a.lastModel, a.logsAlert, a.logs)
+	}
+}
+
+func TestInterruptSwitchAbortsWhenUnloadStillStopping(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, r.URL.Path)
+		mu.Unlock()
+		fmt.Fprint(w, `{"is_downloading":false,"is_loading_vram":true,"task_message":"正在停止装载，还没有停下来；停下来之后才能加载别的模型。","llm_server":{"state":"starting","online":false}}`)
+	}))
+	defer server.Close()
+
+	a := fakeApp(t)
+	stateLoading(a)
+	a.serverURL, a.disableBackground, a.serial = server.URL, false, &sync.Mutex{}
+	a.onMain(func() { a.switchTo("gemma4-31b") })
+	awaitConsole(t, a, func() bool { return !a.cancellingLoad && !a.asking })
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(calls, []string{"/api/unload_model"}) {
+		t.Fatalf("must not post /api/load_model while old load is still stopping: calls=%v", calls)
+	}
+	if a.switching != "" || !strings.Contains(a.toast, "尚未完全停止") {
+		t.Errorf("switching=%q toast=%q", a.switching, a.toast)
+	}
+}

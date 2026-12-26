@@ -154,6 +154,9 @@ type App struct {
 	discovering       bool
 	switching         string // model id being loaded
 	asking            bool   // the instance has not taken that load yet: a poll says nothing about it
+	cancellingLoad    bool   // an in-flight /api/unload_model is interrupting a load
+	loadGen           uint64 // guards in-flight load/cancel goroutines against superseding actions
+	askDone           chan struct{}
 	releasing         bool
 	userClearedURL    bool
 	idleWarned        bool
@@ -163,6 +166,7 @@ type App struct {
 	askRelease        *ui.Signal[bool]
 	askSwitch         *ui.Signal[bool]
 	askUnload         *ui.Signal[bool]
+	askCancelLoad     *ui.Signal[bool]
 	switchTarget      string
 	binding           bool               // waiting for the Google authorization code
 	skipSignIn        bool               // the sign-in page was passed by for now: the console shows with no account bound
@@ -194,7 +198,7 @@ func newApp(p Paths) *App {
 		gcpProject: ui.NewSignal(""),
 		urlDraft: ui.NewSignal(""), authCode: ui.NewSignal(""), pickOpen: ui.NewSignal(false),
 		askRelease: ui.NewSignal(false), askSwitch: ui.NewSignal(false),
-		askUnload: ui.NewSignal(false), askLogout: ui.NewSignal(false), add: newAddModel(),
+		askUnload: ui.NewSignal(false), askCancelLoad: ui.NewSignal(false), askLogout: ui.NewSignal(false), add: newAddModel(),
 		untilText: ui.NewSignal(""), capText: ui.NewSignal(defaultCap), askQuit: ui.NewSignal(false)}
 	m := a.set.Load()
 	a.serverURL = str(m, "colabServerURL", "")
@@ -945,30 +949,92 @@ func (a *App) openURL(u string) {
 	}
 }
 
-// switchTo loads id on :8081, replacing whatever runs there (the server stops it first).
+// switchTo loads id on :8081, replacing whatever runs there or interrupting a load in flight.
 func (a *App) switchTo(id string) {
 	url := a.serverURL
-	if url == "" || !a.connected || a.switching != "" {
+	if url == "" || !a.connected || a.cancellingLoad {
 		return
 	}
-	a.switching, a.switchAt, a.asking = id, a.now(), true
-	doing := "正在加载 "
-	if _, _, online := a.servedModel(); online {
-		doing = "正在切换到 "
+	if a.switching == id && a.loadingModel() {
+		return
 	}
-	a.flash(doing + a.modelName(id) + "，下载并装载要几分钟")
+	interrupt := a.loadingModel()
+	prevID, prevAskDone := a.switching, a.askDone
+	a.loadGen++
+	gen := a.loadGen
+	askDone := make(chan struct{})
+	a.askDone = askDone
+	a.switching, a.switchAt, a.asking = id, a.now(), true
+	if interrupt {
+		a.cancellingLoad = true
+		if prevID != "" {
+			a.flash("正在取消 " + a.modelName(prevID) + " 并切换到 " + a.modelName(id))
+		} else {
+			a.flash("正在中断当前装载并切换到 " + a.modelName(id))
+		}
+	} else {
+		doing := "正在加载 "
+		if _, _, online := a.servedModel(); online {
+			doing = "正在切换到 "
+		}
+		a.flash(doing + a.modelName(id) + "，下载并装载要几分钟")
+	}
 	ctx := a.ctxK * 1024
 	hf, other := a.hfToken, a.listDiffers()
-	a.once("switch", func() {
+	if a.disableBackground {
+		close(askDone)
+		return
+	}
+	go func() {
+		defer close(askDone)
+		if interrupt {
+			if prevAskDone != nil {
+				<-prevAskDone
+			}
+			stale := false
+			a.onMain(func() { stale = a.loadGen != gen || url != a.serverURL })
+			if stale {
+				return
+			}
+			st, err := a.server.Post(url, "/api/unload_model", map[string]any{"model_id": ""})
+			proceed := false
+			a.apply(func() {
+				if a.loadGen != gen || url != a.serverURL {
+					return
+				}
+				a.cancellingLoad = false
+				if err != nil {
+					a.switching, a.switchAt, a.asking = "", time.Time{}, false
+					a.notify("中断上一个装载失败", shortErr(err))
+					a.noteAuth(err)
+					return
+				}
+				a.applyControlStatus(st)
+				if st.loading() {
+					a.switching, a.switchAt, a.asking = "", time.Time{}, false
+					a.flash("上一个装载尚未完全停止，请稍后再切换 " + a.modelName(id))
+					return
+				}
+				proceed = true
+			})
+			if !proceed {
+				return
+			}
+		}
 		if other { // the model may be one the instance has not heard of
 			a.pushList()
+			stale := false
+			a.onMain(func() { stale = a.loadGen != gen || url != a.serverURL })
+			if stale {
+				return
+			}
 		}
 		st, err := a.server.Post(url, "/api/load_model", map[string]any{
 			"model_id": id, "context_length": ctx, "hf_token": hf,
 		})
 		a.apply(func() {
-			if a.switching != id {
-				return // already released
+			if a.loadGen != gen || a.switching != id {
+				return // cancelled, superseded, or released
 			}
 			a.asking = false
 			if url != a.serverURL {
@@ -985,7 +1051,59 @@ func (a *App) switchTo(id string) {
 			_ = a.set.Set(map[string]any{"selectedModelID": id})
 			a.applyControlStatus(st)
 		})
-	})
+	}()
+}
+
+// cancelLoad aborts an in-flight model download or load on the server via /api/unload_model.
+func (a *App) cancelLoad() {
+	url := a.serverURL
+	if url == "" || !a.connected || !a.loadingModel() || a.cancellingLoad {
+		return
+	}
+	prevID, prevAskDone := a.switching, a.askDone
+	a.loadGen++
+	gen := a.loadGen
+	a.cancellingLoad = true
+	a.switching, a.switchAt, a.asking, a.askDone = "", time.Time{}, false, nil
+	if prevID != "" {
+		a.flash("正在取消装载 " + a.modelName(prevID) + "…")
+	} else {
+		a.flash("正在取消当前模型装载…")
+	}
+	if a.disableBackground {
+		return
+	}
+	go func() {
+		if prevAskDone != nil {
+			<-prevAskDone
+		}
+		stale := false
+		a.onMain(func() { stale = a.loadGen != gen || url != a.serverURL })
+		if stale {
+			return
+		}
+		st, err := a.server.Post(url, "/api/unload_model", map[string]any{"model_id": ""})
+		a.apply(func() {
+			if a.loadGen != gen || url != a.serverURL {
+				return
+			}
+			a.cancellingLoad = false
+			if err != nil {
+				a.flash("取消装载失败：" + shortErr(err))
+				a.noteAuth(err)
+				return
+			}
+			a.applyControlStatus(st)
+			switch {
+			case st.loading():
+				a.flash("云端仍在停止上一个装载，请稍候")
+			case prevID != "":
+				a.flash("已取消装载 " + a.modelName(prevID))
+			default:
+				a.flash("已取消模型装载")
+			}
+		})
+	}()
 }
 
 func (a *App) unload(id string) {
@@ -1061,7 +1179,8 @@ func (a *App) finishRelease(m map[string]any, err error) {
 		return
 	}
 	a.setServerURL("", false)
-	a.switching, a.switchAt, a.asking = "", time.Time{}, false
+	a.loadGen++
+	a.switching, a.switchAt, a.asking, a.cancellingLoad, a.askDone = "", time.Time{}, false, false, nil
 	a.status, a.connected = nil, false
 	a.acct.Burn = 0
 	a.accessEpoch++

@@ -266,6 +266,8 @@ func (a *App) modelState() (string, s.Color) {
 		return "唤醒中", pal.Warning
 	case a.modelIs(modelStuck) && a.switching == "":
 		return "没有反应", pal.Danger
+	case a.cancellingLoad && a.switching == "":
+		return "取消中", pal.Warning
 	case a.loadingModel():
 		return "加载中", pal.Warning
 	case online && busy > 0:
@@ -297,10 +299,16 @@ func (a *App) modelHeadline() headline {
 		h.text, h.col, h.hint, h.timer = a.wakeTitle(), pal.Text, "", a.wakeElapsed()
 	case a.modelIs(modelStuck) && a.switching == "":
 		h.text, h.hint = "模型没有反应", "进程还在，但 30 秒没有应答。可以重新加载它，或换一个。"
+	case a.cancellingLoad && a.switching == "":
+		h.text, h.col, h.hint = "正在取消装载", pal.Text, ""
 	case a.loadingModel():
 		h.text, h.col, h.hint = "正在装载模型", pal.Text, "" // a load some other client began names no model
 		if a.switching != "" {
-			h.text = "正在装载 " + a.modelName(a.switching)
+			if a.cancellingLoad {
+				h.text = "正在切换到 " + a.modelName(a.switching)
+			} else {
+				h.text = "正在装载 " + a.modelName(a.switching)
+			}
 			if !a.switchAt.IsZero() {
 				h.timer = mmss(a.now().Sub(a.switchAt).Seconds())
 			}
@@ -476,6 +484,51 @@ func (a *App) servedRows() {
 				return a.status.TaskProgress
 			}, is(pal.Accent), "装载进度")
 			words(message, 12, pal.Text3, s.FontFeatures("tnum"), s.SingleLine(true)).Tooltip(message).ContentTransition(numeric)
+		})
+	})
+	ui.Watch(a.follow(a.loadingModel), func(loading, _ bool) {
+		if !loading {
+			a.askCancelLoad.Set(false)
+		}
+	})
+	ui.Show(a.follow(func() bool { return a.loadingModel() && a.connected && !a.waking }), func() {
+		ui.Row().Style(s.Gap(8), s.Wrap(true), liveMotion).Children(func() {
+			ui.DynamicOn(a.follow(func() bool { return len(a.catalog) > 0 && !a.cancellingLoad }), func(can bool) {
+				const label = "换个模型 ▾"
+				if can {
+					a.button(label, button{do: func() {}, tip: is("中断当前装载，改为加载其他模型")}).Menu(a.modelMenu)
+					return
+				}
+				a.button(label, button{off: func() string {
+					if a.cancellingLoad {
+						return "正在取消当前装载…"
+					}
+					return "模型库是空的"
+				}})
+			})
+			cancelBtn := a.button(a.follow(func() string {
+				if a.cancellingLoad {
+					return "正在取消…"
+				}
+				return "取消装载"
+			}), button{look: is(warn), off: func() string {
+				if a.cancellingLoad {
+					return "正在停止云端下载与装载进程…"
+				}
+				return ""
+			}, tip: is("立即中断当前模型的下载与装载"), do: func() { a.askCancelLoad.Set(true) }})
+			a.confirmHere(cancelBtn, a.askCancelLoad, question{
+				title: func() string {
+					if a.switching != "" {
+						return "取消装载 " + a.modelName(a.switching) + "？"
+					}
+					return "取消当前模型装载？"
+				},
+				cost:   is("会立即中断云端的下载和装载进程；未下完的文件会在下次加载时自动清理，GPU 仍在计费。"),
+				yes:    is("确认取消"),
+				danger: true,
+				do:     a.cancelLoad,
+			})
 		})
 	})
 	ui.Show(a.follow(func() bool { return a.reporting() && a.status.VRAMTotal > 0 }), func() {
