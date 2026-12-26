@@ -399,6 +399,11 @@ type Status struct {
 	GPUName        string            `json:"gpu_name"`
 	VRAMUsed       float64           `json:"vram_used_gb"`
 	VRAMTotal      float64           `json:"vram_total_gb"`
+	GPUUtilPct     *float64          `json:"gpu_util_pct,omitempty"`
+	GPUTempC       *float64          `json:"gpu_temp_c,omitempty"`
+	GPUPowerW      *float64          `json:"gpu_power_w,omitempty"`
+	CPUUtilPct     *float64          `json:"cpu_util_pct,omitempty"`
+	CPUCores       int               `json:"cpu_cores,omitempty"`
 	RAMUsed        float64           `json:"ram_used_gb"`
 	RAMTotal       float64           `json:"ram_total_gb"`
 	DiskUsed       float64           `json:"disk_used_gb"`

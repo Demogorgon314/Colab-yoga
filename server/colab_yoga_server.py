@@ -476,6 +476,10 @@ class _NvmlMemoryV2(ctypes.Structure):
                 ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
 
 
+class _NvmlUtilization(ctypes.Structure):
+    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+
 def _load_nvml():
     for lib_name in ("libnvidia-ml.so.1", "libnvidia-ml.so", "nvml.dll"):
         try:
@@ -532,6 +536,18 @@ class _NvmlReader:
         except (OSError, AttributeError):
             self._off = True  # no library or too old a driver: nothing to retry
             raise
+        for attr, argtypes in (
+            ("nvmlDeviceGetUtilizationRates", [ctypes.c_void_p, ctypes.POINTER(_NvmlUtilization)]),
+            ("nvmlDeviceGetTemperature", [ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint)]),
+            ("nvmlDeviceGetPowerUsage", [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]),
+        ):
+            fn = getattr(lib, attr, None)
+            if fn is not None:
+                try:
+                    fn.argtypes = argtypes
+                    fn.restype = ctypes.c_int
+                except Exception:
+                    pass
         if lib.nvmlInit_v2() != 0:
             raise OSError("nvmlInit failed")
         handle = ctypes.c_void_p()
@@ -561,12 +577,121 @@ class _NvmlReader:
             raise OSError("nvmlDeviceGetMemoryInfo failed")
         return self._name, mem.used / _GB, mem.total / _GB
 
+    def query_extras(self) -> Dict[str, Optional[float]]:
+        """Optional GPU utilization %, temperature C, and power W from an already-open NVML handle."""
+        out: Dict[str, Optional[float]] = {"gpu_util_pct": None, "gpu_temp_c": None, "gpu_power_w": None}
+        if self._off or self._lib is None or self._handle is None:
+            return out
+        with self._lock:
+            lib, handle = self._lib, self._handle
+            if lib is None or handle is None:
+                return out
+            fn = getattr(lib, "nvmlDeviceGetUtilizationRates", None)
+            if fn is not None:
+                try:
+                    u = _NvmlUtilization()
+                    if fn(handle, ctypes.byref(u)) == 0:
+                        out["gpu_util_pct"] = float(min(100, max(0, int(u.gpu))))
+                except Exception:
+                    pass
+            fn = getattr(lib, "nvmlDeviceGetTemperature", None)
+            if fn is not None:
+                try:
+                    t = ctypes.c_uint()
+                    if fn(handle, 0, ctypes.byref(t)) == 0:
+                        out["gpu_temp_c"] = float(int(t.value))
+                except Exception:
+                    pass
+            fn = getattr(lib, "nvmlDeviceGetPowerUsage", None)
+            if fn is not None:
+                try:
+                    mw = ctypes.c_uint()
+                    if fn(handle, ctypes.byref(mw)) == 0:
+                        out["gpu_power_w"] = round(int(mw.value) / 1000.0, 1)
+                except Exception:
+                    pass
+        return out
+
 
 _NVML = _NvmlReader()
 
 
+def _parse_optional_float(text: str) -> Optional[float]:
+    s = (text or "").strip()
+    if not s or s.upper() in ("N/A", "[N/A]", "NONE"):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _query_nvidia_smi_extras() -> Dict[str, Optional[float]]:
+    out: Dict[str, Optional[float]] = {"gpu_util_pct": None, "gpu_temp_c": None, "gpu_power_w": None}
+    try:
+        raw = subprocess.run(
+            ["nvidia-smi", "--query-gpu=utilization.gpu,temperature.gpu,power.draw", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5, check=True,
+        ).stdout
+        parts = [p.strip() for p in raw.strip().splitlines()[0].split(",")]
+        if len(parts) >= 3:
+            util = _parse_optional_float(parts[0])
+            temp = _parse_optional_float(parts[1])
+            power = _parse_optional_float(parts[2])
+            if util is not None:
+                out["gpu_util_pct"] = round(min(100.0, max(0.0, util)), 1)
+            if temp is not None:
+                out["gpu_temp_c"] = round(temp, 1)
+            if power is not None:
+                out["gpu_power_w"] = round(power, 1)
+    except Exception:
+        pass
+    return out
+
+
 def _read_gpu() -> Optional[Tuple[str, float, float]]:
     return _NVML.query() or _query_nvidia_smi()
+
+
+def _read_gpu_extras() -> Dict[str, Optional[float]]:
+    nvml = _NVML.query_extras()
+    if any(v is not None for v in nvml.values()):
+        return nvml
+    return _query_nvidia_smi_extras()
+
+
+_CPU_PREV_SAMPLE: Optional[Tuple[int, int]] = None
+_CPU_LOCK = threading.Lock()
+
+
+def _read_cpu_stats(proc_stat: str = "/proc/stat") -> Tuple[Optional[float], int]:
+    """(cpu_util_pct or None, cpu_cores) from /proc/stat delta; zero subprocesses."""
+    global _CPU_PREV_SAMPLE
+    cores = os.cpu_count() or 0
+    try:
+        with open(proc_stat, "r", encoding="utf-8") as f:
+            line = f.readline().strip()
+    except OSError:
+        return None, cores
+    parts = line.split()
+    if len(parts) < 5 or parts[0] != "cpu":
+        return None, cores
+    try:
+        vals = [int(x) for x in parts[1:]]
+    except ValueError:
+        return None, cores
+    idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+    total = sum(vals)
+    with _CPU_LOCK:
+        prev = _CPU_PREV_SAMPLE
+        _CPU_PREV_SAMPLE = (total, idle)
+    if prev is None:
+        return None, cores
+    dt = total - prev[0]
+    di = idle - prev[1]
+    if dt <= 0:
+        return 0.0, cores
+    return round(max(0.0, min(100.0, (dt - di) * 100.0 / dt)), 1), cores
 
 
 def _read_ram_gb() -> Tuple[float, float]:
@@ -597,15 +722,23 @@ def _build_hardware_snapshot() -> Dict[str, Any]:
     gpu = _read_gpu()
     if gpu is None:
         gpu_name, vram_used, vram_total, cu_rate = NO_GPU_NAME, 0.0, 0.0, NO_GPU_CU_RATE
+        gpu_extras: Dict[str, Optional[float]] = {"gpu_util_pct": None, "gpu_temp_c": None, "gpu_power_w": None}
     else:
         gpu_name, vram_used, vram_total = gpu[0], round(gpu[1], 2), round(gpu[2], 2)
         cu_rate = estimate_cu_burn_rate(gpu_name)
+        gpu_extras = _read_gpu_extras()
+    cpu_util, cpu_cores = _read_cpu_stats()
     ram_total, ram_used = _read_ram_gb()
     disk_total, disk_used = _read_disk_gb()
     return {
         "gpu_name": gpu_name,
         "vram_used_gb": vram_used,
         "vram_total_gb": vram_total,
+        "gpu_util_pct": gpu_extras["gpu_util_pct"],
+        "gpu_temp_c": gpu_extras["gpu_temp_c"],
+        "gpu_power_w": gpu_extras["gpu_power_w"],
+        "cpu_util_pct": cpu_util,
+        "cpu_cores": cpu_cores,
         "cu_burn_rate_per_hour": cu_rate,
         "ram_used_gb": ram_used,
         "ram_total_gb": ram_total,
@@ -2441,6 +2574,11 @@ def get_status() -> Dict[str, Any]:
         "gpu_name": hw["gpu_name"],
         "vram_used_gb": hw["vram_used_gb"],
         "vram_total_gb": hw["vram_total_gb"],
+        "gpu_util_pct": hw.get("gpu_util_pct"),
+        "gpu_temp_c": hw.get("gpu_temp_c"),
+        "gpu_power_w": hw.get("gpu_power_w"),
+        "cpu_util_pct": hw.get("cpu_util_pct"),
+        "cpu_cores": hw.get("cpu_cores", 0),
         "ram_used_gb": hw["ram_used_gb"],
         "ram_total_gb": hw["ram_total_gb"],
         "disk_used_gb": hw["disk_used_gb"],
@@ -2601,6 +2739,7 @@ def main() -> None:
     install_console_mirror()
     load_api_token()  # before the port opens: no request is ever served without one
     load_idle_setting()
+    _read_cpu_stats()  # prime /proc/stat baseline so the first /api/status poll reports CPU %
     _USE.start(_runtime_uptime_seconds())
     print(f"Colab-yoga server {SERVER_VERSION} 启动中 (port {SERVER_PORT})，控制接口需要 Bearer 令牌", flush=True)
     # llama-server and the MCP forwarder are deliberately left to run on their own.

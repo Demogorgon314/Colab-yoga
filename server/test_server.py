@@ -35,7 +35,9 @@ if os.name == "nt":  # the boot scripts here are real processes; none may show a
     subprocess.Popen = functools.partial(subprocess.Popen, creationflags=subprocess.CREATE_NO_WINDOW)
 
 CONTRACT_STATUS_FIELDS = {
-    "server_version", "runners_sha", "gpu_name", "vram_used_gb", "vram_total_gb", "ram_used_gb", "ram_total_gb",
+    "server_version", "runners_sha", "gpu_name", "vram_used_gb", "vram_total_gb",
+    "gpu_util_pct", "gpu_temp_c", "gpu_power_w", "cpu_util_pct", "cpu_cores",
+    "ram_used_gb", "ram_total_gb",
     "disk_used_gb", "disk_total_gb", "uptime_seconds", "session_cu_used", "cu_burn_rate_per_hour",
     "idle_timeout_minutes", "idle_remaining_seconds", "loaded_model_ids", "is_downloading",
     "is_loading_vram", "task_progress", "task_message", "console_lines", "context_length", "llm_server",
@@ -979,6 +981,34 @@ class NvmlReaderTest(unittest.TestCase):
                 mock.patch.object(srv, "_query_nvidia_smi") as smi:
             self.assertEqual(srv._read_gpu(), ("n", 1.0, 2.0))
             smi.assert_not_called()
+
+    def test_nvml_extras_and_cpu_proc_stat_delta(self):
+        fake = FakeNvml()
+        fake.nvmlDeviceGetUtilizationRates = fake._Fn(lambda h, ref: (setattr(ref._obj, "gpu", 97), 0)[1])
+        fake.nvmlDeviceGetTemperature = fake._Fn(lambda h, sensor, ref: (setattr(ref._obj, "value", 64), 0)[1])
+        fake.nvmlDeviceGetPowerUsage = fake._Fn(lambda h, ref: (setattr(ref._obj, "value", 342500), 0)[1])
+        reader = srv._NvmlReader(loader=lambda: fake)
+        with self.smi():
+            self.assertIsNotNone(reader.query())
+            extras = reader.query_extras()
+        self.assertEqual(extras, {"gpu_util_pct": 97.0, "gpu_temp_c": 64.0, "gpu_power_w": 342.5})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stat_path = os.path.join(tmp, "stat")
+            saved = srv._CPU_PREV_SAMPLE
+            srv._CPU_PREV_SAMPLE = None
+            try:
+                with open(stat_path, "w", encoding="utf-8") as f:
+                    f.write("cpu  100 0 50 850 0 0 0 0\n")
+                first, cores = srv._read_cpu_stats(stat_path)
+                self.assertIsNone(first)
+                self.assertGreaterEqual(cores, 1)
+                with open(stat_path, "w", encoding="utf-8") as f:
+                    f.write("cpu  140 0 70 890 0 0 0 0\n")
+                second, _ = srv._read_cpu_stats(stat_path)
+                self.assertEqual(second, 60.0)
+            finally:
+                srv._CPU_PREV_SAMPLE = saved
 
 
 class CountingOpener:

@@ -271,6 +271,9 @@ func (a *App) modelState() (string, s.Color) {
 	case a.loadingModel():
 		return "加载中", pal.Warning
 	case online && busy > 0:
+		if a.servedEngine() == "comfyui" {
+			return "生成中", pal.Info
+		}
 		return "推理中", pal.Info
 	case online:
 		return "运行中", pal.Success
@@ -559,77 +562,116 @@ func (a *App) servedRows() {
 	})
 	// With no server and no model answering there is nothing to count: no row of dashes.
 	ui.Show(a.follow(func() bool { return a.reporting() || a.access.Llama.OK }), func() {
-		ui.Row().Style(s.Wrap(true), s.GapX(28), s.GapY(12), liveMotion).Children(func() {
-			llm := func() *LLMServer {
-				if a.reporting() && a.status.LLM != nil && a.status.LLM.Online {
-					return a.status.LLM
-				}
-				return nil
+		llm := func() *LLMServer {
+			if a.reporting() && a.status.LLM != nil && a.status.LLM.Online {
+				return a.status.LLM
 			}
-			a.metric("生成速度", 16, func() reading {
-				r := reading{value: "—", col: pal.Text}
-				if l := llm(); l != nil {
-					switch {
-					case l.DecodeTPS > 0:
-						r.value, r.col = fmt.Sprintf("%.1f tok/s", l.DecodeTPS), pal.Success
-						if l.SlotsBusy > 1 {
-							r.sub = "实时并行总吞吐"
-						} else {
-							r.sub = "实时生成"
+			return nil
+		}
+		ui.DynamicOn(a.follow(func() bool { return a.servedEngine() == "comfyui" }), func(isComfy bool) {
+			ui.Row().Style(s.Wrap(true), s.GapX(28), s.GapY(12), liveMotion).Children(func() {
+				if isComfy {
+					a.metric("生成状态", 16, func() reading {
+						r := reading{value: "—", col: pal.Text}
+						if l := llm(); l != nil {
+							if l.SlotsBusy > 0 {
+								r.value, r.sub, r.col = "生成中", "工作流执行中", pal.Success
+							} else {
+								r.value, r.sub, r.col = "空闲", "待命", pal.Text2
+							}
 						}
-					case l.Phase == "prefill":
-						r.col = pal.Accent
-						if l.PrefillTPS > 0 {
-							r.value, r.sub = fmt.Sprintf("%.0f tok/s", l.PrefillTPS), "输入 Prefill"
-						} else {
-							r.value, r.sub = "Prefill…", "处理提示词"
+						return r
+					})
+					a.metric("并发槽位", 16, func() reading {
+						r := reading{value: "—", col: pal.Text}
+						if l := llm(); l != nil {
+							r.value = fmt.Sprintf("%d / %d 忙", l.SlotsBusy, l.SlotsTotal)
+							switch {
+							case l.SlotsBusy > 1:
+								r.sub, r.col = fmt.Sprintf("并行 %d 路", l.SlotsBusy), pal.Accent
+							case l.SlotsBusy == 1:
+								r.sub, r.col = "单任务串行", pal.Accent
+							default:
+								r.sub = "空闲"
+							}
+						} else if a.access.Llama.OK {
+							r.value = fmt.Sprintf("%d / %d 忙", a.access.Llama.SlotsBusy, a.access.Llama.SlotsTotal)
 						}
-					case l.LastDecodeTPS > 0:
-						r.value, r.sub, r.col = fmt.Sprintf("%.1f tok/s", l.LastDecodeTPS), "上次生成", pal.Text2
-					}
+						return r
+					})
+					a.metric("最近一次生成", 16, func() reading {
+						if l := llm(); l != nil {
+							return reading{value: ago(l.LastActiveAge), col: pal.Text}
+						}
+						return reading{value: "—", col: pal.Text}
+					})
+					return
 				}
-				return r
-			})
-			a.metric("推理槽位", 16, func() reading {
-				r := reading{value: "—", col: pal.Text}
-				if l := llm(); l != nil {
-					r.value = fmt.Sprintf("%d / %d 忙", l.SlotsBusy, l.SlotsTotal)
-					switch {
-					case l.SlotsBusy > 1:
-						r.sub, r.col = fmt.Sprintf("并行 %d 路", l.SlotsBusy), pal.Accent
-					case l.SlotsBusy == 1 && l.Phase == "prefill":
-						r.sub, r.col = "Prefill 中", pal.Accent
-					case l.SlotsBusy == 1:
-						r.sub, r.col = "生成中", pal.Success
-					default:
-						r.sub = "空闲"
-					}
-				} else if a.access.Llama.OK {
-					r.value = fmt.Sprintf("%d / %d 忙", a.access.Llama.SlotsBusy, a.access.Llama.SlotsTotal)
-				}
-				return r
-			})
-			ui.Show(a.follow(func() bool { l := llm(); return l != nil && l.CtxUsedTokens > 0 }), func() {
-				a.metric("当前上下文", 16, func() reading {
+				a.metric("生成速度", 16, func() reading {
 					r := reading{value: "—", col: pal.Text}
-					if l := llm(); l != nil && l.CtxUsedTokens > 0 {
-						r.value = formatTokenCount(l.CtxUsedTokens)
-						if l.CacheHitPct >= 0 {
-							r.sub = fmt.Sprintf("缓存命中 %.1f%%", l.CacheHitPct)
+					if l := llm(); l != nil {
+						switch {
+						case l.DecodeTPS > 0:
+							r.value, r.col = fmt.Sprintf("%.1f tok/s", l.DecodeTPS), pal.Success
+							if l.SlotsBusy > 1 {
+								r.sub = "实时并行总吞吐"
+							} else {
+								r.sub = "实时生成"
+							}
+						case l.Phase == "prefill":
+							r.col = pal.Accent
+							if l.PrefillTPS > 0 {
+								r.value, r.sub = fmt.Sprintf("%.0f tok/s", l.PrefillTPS), "输入 Prefill"
+							} else {
+								r.value, r.sub = "Prefill…", "处理提示词"
+							}
+						case l.LastDecodeTPS > 0:
+							r.value, r.sub, r.col = fmt.Sprintf("%.1f tok/s", l.LastDecodeTPS), "上次生成", pal.Text2
 						}
 					}
 					return r
 				})
-			})
-			a.metric("最近一次推理", 16, func() reading {
-				if l := llm(); l != nil {
-					return reading{value: ago(l.LastActiveAge), col: pal.Text}
-				}
-				return reading{value: "—", col: pal.Text}
-			})
-			a.metric("本机 MCP", 16, func() reading {
-				text, col := a.mcpSummary(pal)
-				return reading{value: text, col: col}
+				a.metric("推理槽位", 16, func() reading {
+					r := reading{value: "—", col: pal.Text}
+					if l := llm(); l != nil {
+						r.value = fmt.Sprintf("%d / %d 忙", l.SlotsBusy, l.SlotsTotal)
+						switch {
+						case l.SlotsBusy > 1:
+							r.sub, r.col = fmt.Sprintf("并行 %d 路", l.SlotsBusy), pal.Accent
+						case l.SlotsBusy == 1 && l.Phase == "prefill":
+							r.sub, r.col = "Prefill 中", pal.Accent
+						case l.SlotsBusy == 1:
+							r.sub, r.col = "生成中", pal.Success
+						default:
+							r.sub = "空闲"
+						}
+					} else if a.access.Llama.OK {
+						r.value = fmt.Sprintf("%d / %d 忙", a.access.Llama.SlotsBusy, a.access.Llama.SlotsTotal)
+					}
+					return r
+				})
+				ui.Show(a.follow(func() bool { l := llm(); return l != nil && l.CtxUsedTokens > 0 }), func() {
+					a.metric("当前上下文", 16, func() reading {
+						r := reading{value: "—", col: pal.Text}
+						if l := llm(); l != nil && l.CtxUsedTokens > 0 {
+							r.value = formatTokenCount(l.CtxUsedTokens)
+							if l.CacheHitPct >= 0 {
+								r.sub = fmt.Sprintf("缓存命中 %.1f%%", l.CacheHitPct)
+							}
+						}
+						return r
+					})
+				})
+				a.metric("最近一次推理", 16, func() reading {
+					if l := llm(); l != nil {
+						return reading{value: ago(l.LastActiveAge), col: pal.Text}
+					}
+					return reading{value: "—", col: pal.Text}
+				})
+				a.metric("本机 MCP", 16, func() reading {
+					text, col := a.mcpSummary(pal)
+					return reading{value: text, col: col}
+				})
 			})
 		})
 	})
@@ -749,24 +791,76 @@ func formatTokenCount(tokens int) string {
 // ─── Hardware ─────────────────────────────────────────────────────────────────
 
 func (a *App) hardwareCard() {
-	card(3, "硬件与吞吐", "已用 / 总量；快满时变色", nil, func() {
-		ui.Row().Style(s.Wrap(true), s.GapX(48), s.GapY(12)).Children(func() {
-			a.figure("推理速度", 20, func() reading {
-				if a.reporting() && a.status.LLM != nil && a.status.LLM.Online {
-					l := a.status.LLM
-					switch {
-					case l.DecodeTPS > 0:
-						return reading{value: fmt.Sprintf("%.1f tok/s", l.DecodeTPS), col: pal.Success}
-					case l.Phase == "prefill":
-						return reading{value: "Prefill 中", col: pal.Accent}
-					case l.LastDecodeTPS > 0:
-						return reading{value: fmt.Sprintf("空闲 · 上次 %.1f", l.LastDecodeTPS), col: pal.Text2}
-					default:
-						return reading{value: "0.0 tok/s", col: pal.Text}
-					}
+	card(3, "硬件与吞吐", "实时算力、显存、内存与磁盘占用；高负载或快满时变色", nil, func() {
+		ui.Row().Style(s.Wrap(true), s.GapX(28), s.GapY(14), s.Align(s.Start)).Children(func() {
+			ui.DynamicOn(a.follow(func() bool { return a.servedEngine() == "comfyui" }), func(isComfy bool) {
+				if isComfy {
+					a.figure("生成状态", 18, func() reading {
+						if a.reporting() && a.status.LLM != nil && a.status.LLM.Online {
+							if a.status.LLM.SlotsBusy > 0 {
+								return reading{value: "生成中", sub: "工作流运行中", col: pal.Success}
+							}
+							return reading{value: "空闲", sub: "等待任务", col: pal.Text2}
+						}
+						return reading{value: "—", col: pal.Text3}
+					}, false).Style(s.MinWidth(110))
+					return
 				}
-				return reading{value: "—", col: pal.Text3}
-			}, false)
+				a.figure("推理速度", 18, func() reading {
+					if a.reporting() && a.status.LLM != nil && a.status.LLM.Online {
+						l := a.status.LLM
+						switch {
+						case l.DecodeTPS > 0:
+							return reading{value: fmt.Sprintf("%.1f tok/s", l.DecodeTPS), col: pal.Success}
+						case l.Phase == "prefill":
+							return reading{value: "Prefill 中", col: pal.Accent}
+						case l.LastDecodeTPS > 0:
+							return reading{value: fmt.Sprintf("空闲 · 上次 %.1f", l.LastDecodeTPS), col: pal.Text2}
+						default:
+							return reading{value: "0.0 tok/s", col: pal.Text}
+						}
+					}
+					return reading{value: "—", col: pal.Text3}
+				}, false).Style(s.MinWidth(130))
+			})
+			ui.Show(a.follow(func() bool { return a.reporting() && a.status.GPUUtilPct != nil }), func() {
+				a.resourceTile("GPU 算力", func() (string, string, float64, s.Color) {
+					if !a.reporting() || a.status.GPUUtilPct == nil {
+						return "—", "", 0, pal.Text3
+					}
+					pct := clamp01(*a.status.GPUUtilPct / 100.0)
+					var parts []string
+					if a.status.GPUTempC != nil {
+						parts = append(parts, fmt.Sprintf("%.0f°C", *a.status.GPUTempC))
+					}
+					if a.status.GPUPowerW != nil {
+						parts = append(parts, fmt.Sprintf("%.0fW", *a.status.GPUPowerW))
+					}
+					col := pal.Text
+					switch {
+					case a.status.GPUTempC != nil && *a.status.GPUTempC >= 85:
+						col = pal.Danger
+					case pct >= 0.5:
+						col = pal.Success
+					case pct >= 0.1:
+						col = pal.Accent
+					}
+					return fmt.Sprintf("%.0f%%", *a.status.GPUUtilPct), strings.Join(parts, " · "), pct, col
+				})
+			})
+			ui.Show(a.follow(func() bool { return a.reporting() && a.status.CPUUtilPct != nil }), func() {
+				a.resourceTile("CPU 占用", func() (string, string, float64, s.Color) {
+					if !a.reporting() || a.status.CPUUtilPct == nil {
+						return "—", "", 0, pal.Text3
+					}
+					pct := clamp01(*a.status.CPUUtilPct / 100.0)
+					sub := ""
+					if a.status.CPUCores > 0 {
+						sub = fmt.Sprintf("%d 核", a.status.CPUCores)
+					}
+					return fmt.Sprintf("%.0f%%", *a.status.CPUUtilPct), sub, pct, fullness(pct)
+				})
+			})
 			a.meter("GPU 显存", func(st *Status) (used, total float64) { return st.VRAMUsed, st.VRAMTotal })
 			a.meter("系统内存", func(st *Status) (used, total float64) { return st.RAMUsed, st.RAMTotal })
 			a.meter("实例磁盘", func(st *Status) (used, total float64) { return st.DiskUsed, st.DiskTotal })
@@ -774,17 +868,57 @@ func (a *App) hardwareCard() {
 	})
 }
 
-// meter shows what is used of one of the server's resources, in the color of how full it
-// is. It changes in place: the machine's load is no reason to keep the window drawing.
+func (a *App) resourceTile(label string, read func() (value, sub string, share float64, col s.Color)) ui.Element {
+	val := a.follow(func() string { v, _, _, _ := read(); return v })
+	sub := a.follow(func() string { _, sb, _, _ := read(); return sb })
+	col := a.follow(func() s.Color { _, _, _, c := read(); return c })
+	share := a.follow(func() float64 { _, _, sh, _ := read(); return clamp01(sh) })
+	barCol := a.follow(func() s.Color {
+		_, _, _, c := read()
+		if c == pal.Text || c == pal.Text3 {
+			return pal.Gauge
+		}
+		return c
+	})
+	return ui.Column().Style(s.Basis(155), s.Grow(1), s.Shrink(1), s.MinWidth(135), s.Gap(5)).Children(func() {
+		ui.Row().Style(s.Gap(6), s.Align(s.Baseline)).Children(func() {
+			words(label, 12, pal.Text3, s.NoWrap(true), s.Grow(1))
+			ui.Show(func() bool { return sub() != "" }, func() {
+				words(sub, 11, pal.Text3, digits, s.NoWrap(true))
+			})
+		})
+		words(val, 18, col, digits, s.NoWrap(true), s.FixedLineHeight(25))
+		a.staticBar(share, barCol, label)
+	})
+}
+
+// staticBar draws a progress bar that updates in a single frame without animation, so
+// routine hardware telemetry changes never keep the window redrawing.
+func (a *App) staticBar(share func() float64, col func() s.Color, label string) ui.Element {
+	track := ui.Box().Style(s.Height(6), s.Width(s.Fill)).Role(ui.RoleProgress).Label(label)
+	a.redrawOn(track, share)
+	fill, bg := lit(track, col, col), steady(track, pal.Hover)
+	return track.Draw(func(pt *ui.Painter, r ui.Rect) {
+		rad := r.H / 2
+		pt.Fill(r, bg(), rad)
+		if k := float32(clamp01(share())); k > 0.002 {
+			pt.Fill(ui.Rect{X: r.X, Y: r.Y, W: max(r.H, r.W*k), H: r.H}, fill(), rad)
+		}
+	})
+}
+
+// meter shows what is used of one of the server's resources with a live gauge bar, in the
+// color of how full it is.
 func (a *App) meter(label string, read func(*Status) (used, total float64)) {
-	a.figure(label, 20, func() reading {
+	a.resourceTile(label, func() (string, string, float64, s.Color) {
 		if a.reporting() {
 			if used, total := read(a.status); total > 0 {
-				return reading{value: fmt.Sprintf("%.1f / %.0f GB", used, total), col: fullness(used / total)}
+				share := clamp01(used / total)
+				return fmt.Sprintf("%.1f / %.0f GB", used, total), fmt.Sprintf("%.0f%%", share*100), share, fullness(share)
 			}
 		}
-		return reading{value: "—", col: pal.Text3}
-	}, false)
+		return "—", "", 0, pal.Text3
+	})
 }
 
 // fullness is the color of a resource of which share is used: plain until it runs short. A

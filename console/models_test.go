@@ -1179,13 +1179,36 @@ func TestComfyUIEngineShowsWebUIAndServiceAPI(t *testing.T) {
 		ID: "video-workflow", Engine: "comfyui", Name: "Video Workflow (ComfyUI)",
 		Alias: "Video-Workflow-Comfy", SizeGB: 41.4, MinVRAMGB: 78.1, Tags: []string{"ComfyUI", "768p"},
 	})
-	a.status.LLM = &LLMServer{Online: true, State: modelReady, Alias: "Video-Workflow-Comfy", ModelID: "video-workflow", SlotsTotal: 1}
-	a.access.Llama = LlamaProbe{OK: true, Alias: "Video-Workflow-Comfy", SlotsTotal: 1}
+	a.status.LLM = &LLMServer{
+		Online: true, State: modelReady, Alias: "Video-Workflow-Comfy", ModelID: "video-workflow",
+		SlotsTotal: 1, SlotsBusy: 1, Phase: "prefill", CtxUsedTokens: 66, CacheHitPct: 0,
+	}
+	gpuUtil, gpuTemp, gpuPower, cpuUtil := 98.0, 64.0, 342.0, 27.0
+	a.status.GPUUtilPct = &gpuUtil
+	a.status.GPUTempC = &gpuTemp
+	a.status.GPUPowerW = &gpuPower
+	a.status.CPUUtilPct = &cpuUtil
+	a.status.CPUCores = 16
+	a.access.Llama = LlamaProbe{OK: true, Alias: "Video-Workflow-Comfy", SlotsTotal: 1, SlotsBusy: 1}
 	tt := show(t, a, 1440, 1200)
 	tt.Advance(2 * time.Second)
-	for _, want := range []string{"打开 ComfyUI", "ComfyUI 网页", "工作流与媒体 API", "复制文档", "在线文档"} {
+	for _, want := range []string{
+		"打开 ComfyUI", "ComfyUI 网页", "工作流与媒体 API", "复制文档", "在线文档",
+		"生成状态", "生成中", "并发槽位", "1 / 1 忙", "最近一次生成",
+		"GPU 算力", "98%", "64°C · 342W", "CPU 占用", "27%", "16 核",
+	} {
 		if !hasTextPart(tt, want) {
 			t.Errorf("comfyui dashboard missing %q; texts=%q", want, tt.Texts())
+		}
+	}
+	for _, unwanted := range []string{"Prefill", "当前上下文", "缓存命中"} {
+		if hasTextPart(tt, unwanted) {
+			t.Errorf("comfyui dashboard should hide LLM metric %q; texts=%q", unwanted, tt.Texts())
+		}
+	}
+	for _, txt := range tt.Texts() {
+		if txt == "本机 MCP" {
+			t.Errorf("comfyui model card should hide LLM metric label 本机 MCP; texts=%q", tt.Texts())
 		}
 	}
 	if err := tt.Click("复制文档"); err != nil {
