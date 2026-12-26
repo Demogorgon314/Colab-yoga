@@ -934,7 +934,13 @@ func (a *App) activeProbeAPIKey() string {
 	return readRunnerAPIKey(a.paths.runnersFile(), curID)
 }
 
-func (a *App) openWeb() { a.openURL(a.activeAccessURL()) }
+func (a *App) openWeb() {
+	u := a.activeAccessURL()
+	if u != "" && a.servedEngine() == "comfyui" {
+		u += "/?engine=comfyui"
+	}
+	a.openURL(u)
+}
 
 func (a *App) openFolder(path string) { a.openURL(path) }
 

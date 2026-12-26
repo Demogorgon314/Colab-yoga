@@ -1194,6 +1194,10 @@ func TestComfyUIEngineShowsWebUIAndServiceAPI(t *testing.T) {
 	if !strings.Contains(a.clip, "/v2/video_generation") || !strings.Contains(a.clip, "Video-Workflow-Comfy") || !strings.Contains(a.clip, "<YOUR_API_KEY>") {
 		t.Errorf("copied comfyui markdown doc missing expected fields: %q", a.clip)
 	}
+	a.openWeb()
+	if len(a.opened) == 0 || !strings.HasSuffix(a.opened[len(a.opened)-1], "/?engine=comfyui") {
+		t.Errorf("comfyui openWeb must bust stale LLM root cache: opened=%q", a.opened)
+	}
 	if w := wayInNamed(t, a, "Magpie"); w.state != "idle" {
 		t.Errorf("Magpie should stay idle for comfyui engine: %+v", w)
 	}
