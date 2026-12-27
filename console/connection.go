@@ -11,16 +11,39 @@ import (
 
 type gpuChoice struct {
 	ID, VRAM, CUPerHour string
+	MaxVRAMGB           float64
 }
 
 // Reference observations, not live quotes. A100 may fall back from high RAM to
 // standard (80 to 40 GB); the same fallback also changes T4's rate. See docs/gpu-reference.md.
 var gpuChoiceList = []gpuChoice{
-	{"G4", "96 GB", "10.1"},
-	{"H100", "80 GB", "18.0"},
-	{"A100", "40/80 GB", "5.3–8.9"},
-	{"L4", "24 GB", "1.5–1.7"},
-	{"T4", "16 GB", "1.1–1.3"},
+	{"G4", "96 GB", "10.1", 96},
+	{"H100", "80 GB", "18.0", 80},
+	{"A100", "40/80 GB", "5.3–8.9", 80},
+	{"L4", "24 GB", "1.5–1.7", 24},
+	{"T4", "16 GB", "1.1–1.3", 16},
+}
+
+func gpuFitsModel(gpu string, m Model) bool {
+	if m.MinVRAMGB <= 0 {
+		return true
+	}
+	return gpuChoiceFor(gpu).MaxVRAMGB+0.5 >= m.MinVRAMGB
+}
+
+func defaultGPUForModel(preferred string, m Model) string {
+	if slices.Contains(gpuChoices, preferred) && gpuFitsModel(preferred, m) {
+		return preferred
+	}
+	for _, g := range gpuChoiceList {
+		if gpuFitsModel(g.ID, m) {
+			return g.ID
+		}
+	}
+	if slices.Contains(gpuChoices, preferred) {
+		return preferred
+	}
+	return gpuChoiceList[0].ID
 }
 
 func (g gpuChoice) label() string {

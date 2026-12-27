@@ -133,11 +133,17 @@ func (a *App) wakeArgs(gpu string, grab bool) []string {
 			args = append(args, "--gcp-project", proj)
 		}
 	}
-	if a.wakeLoadLast && a.acct.Active == 0 && !a.connected && !a.redeploying {
-		if m := a.modelByID(a.lastModel); m != nil {
-			args = append(args, "--load", m.ID)
-		} else if a.lastModel != "" {
-			a.logf("上次的模型已不在清单里，等待选择")
+	if a.acct.Active == 0 && !a.connected && !a.redeploying {
+		if a.wakeLoadModel != "" {
+			if m := a.modelByID(a.wakeLoadModel); m != nil {
+				args = append(args, "--load", m.ID)
+			}
+		} else if a.wakeLoadLast {
+			if m := a.modelByID(a.lastModel); m != nil {
+				args = append(args, "--load", m.ID)
+			} else if a.lastModel != "" {
+				a.logf("上次的模型已不在清单里，等待选择")
+			}
 		}
 	}
 	return args

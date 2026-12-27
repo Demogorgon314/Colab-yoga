@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -51,6 +52,24 @@ func (a *App) startGrab() {
 		return
 	}
 	a.wakeErr = ""
+	a.wakeLoadModel = ""
+	a.startWake(&grabRun{gpu: a.gpu, backend: a.assignBackend, asked: a.now()})
+}
+
+// grabAndLoad remembers the chosen GPU, switches to the dashboard, and keeps asking Colab for
+// that GPU until one is assigned, then automatically loads modelID once the server comes up.
+func (a *App) grabAndLoad(gpu, modelID string) {
+	if a.grabOff() != "" || a.modelByID(modelID) == nil {
+		return
+	}
+	if slices.Contains(gpuChoices, gpu) {
+		a.setGPU(gpu)
+	}
+	a.wakeErr = ""
+	a.wakeLoadModel = modelID
+	a.lastModel = modelID
+	_ = a.set.Set(map[string]any{"selectedModelID": modelID})
+	a.page = "dashboard"
 	a.startWake(&grabRun{gpu: a.gpu, backend: a.assignBackend, asked: a.now()})
 }
 

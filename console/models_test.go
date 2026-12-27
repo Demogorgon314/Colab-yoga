@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1257,5 +1258,52 @@ func TestSidebarCategoryFilter(t *testing.T) {
 	tt.Frame()
 	if !hasTextPart(tt, "Video Gen Model") {
 		t.Errorf("clearing filter should restore 视频 model; texts=%q", tt.Texts())
+	}
+}
+
+func TestModelLoadWithoutInstanceOpensWakeGrabAndAutoLoad(t *testing.T) {
+	a := fakeApp(t)
+	stateIdle(a)
+	a.gpu = "T4" // too small for an 85 GB model; popover must auto-select a GPU that fits
+	big := a.modelByID("qwen38-huihui-v2")
+	if big == nil {
+		t.Fatal("fixture missing qwen38-huihui-v2")
+	}
+	big.MinVRAMGB = 85
+	a.wakeLoadLast = false
+
+	tt := show(t, a, 1440, 1000)
+	tt.Advance(2 * time.Second)
+	if err := tt.Click("加载 " + big.Name); err != nil {
+		t.Fatalf("model load button should be clickable when idle: %v", err)
+	}
+	tt.Frame()
+	tt.Advance(time.Second)
+	if !tt.HasText("唤醒并加载 " + big.Name) {
+		t.Fatalf("wake-and-load popover did not open: %q", tt.Texts())
+	}
+	if !hasTextPart(tt, "需 ≥85G") {
+		t.Errorf("undersized GPU warning missing in popover: %q", tt.Texts())
+	}
+	if err := tt.Click("确认唤醒并加载"); err != nil {
+		t.Fatalf("confirm wake and load failed: %v", err)
+	}
+	tt.Frame()
+	tt.Advance(time.Second)
+	if !a.waking || a.grab == nil || a.wakeGPU != "G4" {
+		t.Fatalf("expected continuous grab on G4: waking=%v grab=%v gpu=%q", a.waking, a.grab, a.wakeGPU)
+	}
+	if a.wakeLoadModel != big.ID || a.lastModel != big.ID {
+		t.Fatalf("expected wakeLoadModel/lastModel=%q, got %q / %q", big.ID, a.wakeLoadModel, a.lastModel)
+	}
+	if a.wakeLoadLast {
+		t.Error("one-shot grabAndLoad must not flip global wakeLoadLast preference")
+	}
+	wantArgs := []string{"wake", "--gpu", "G4", "--grab", "--stdin-cancel", "--load", big.ID}
+	if got := a.wakeArgs("G4", true); !slices.Equal(got, wantArgs) {
+		t.Errorf("wakeArgs = %q, want %q", got, wantArgs)
+	}
+	if !hasTextPart(tt, "抢到后自动加载："+big.Name) {
+		t.Errorf("grab card should display pending auto-load model: %q", tt.Texts())
 	}
 }

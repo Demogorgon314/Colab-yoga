@@ -1187,10 +1187,14 @@ func (a *App) modelRow(gKey string, m Model, name string, solo bool) {
 }
 
 // modelLoad is the button of a model that does not run, and the question it asks.
+// When no instance is running yet, clicking it opens a GPU picker popover that keeps
+// grabbing the chosen GPU and loads this model automatically once the server is up.
 func (a *App) modelLoad(m Model) {
 	verb := func() string {
-		if _, _, online := a.servedModel(); online || a.loadingModel() {
-			return "切换"
+		if a.connected {
+			if _, _, online := a.servedModel(); online || a.loadingModel() {
+				return "切换"
+			}
 		}
 		return "加载"
 	}
@@ -1200,19 +1204,98 @@ func (a *App) modelLoad(m Model) {
 		}
 		return "加载 " + m.Name
 	}
-	ask := ui.NewSignal(false)
+	askSwitch := ui.NewSignal(false)
+	askWake := ui.NewSignal(false)
+	chosenGPU := ui.NewSignal(defaultGPUForModel(a.gpu, m))
 	b := a.button(a.follow(verb), button{off: func() string {
-		switch {
-		case !a.connected:
-			return "先唤醒实例"
-		case a.cancellingLoad:
-			return "正在取消当前装载…"
-		default:
+		if a.connected {
+			if a.cancellingLoad {
+				return "正在取消当前装载…"
+			}
 			return a.modelVRAMOff(&m)
 		}
-	}, do: func() { ask.Set(true) }}, s.Padding(3, 10), s.FontSize(12)).Label(a.follow(label))
-	a.confirmHere(b, ask, question{title: func() string { return label() + "？" }, cost: a.switchCost,
+		if a.acct.Active > 0 {
+			return "已有实例在计费，请先重新部署"
+		}
+		return a.grabOff()
+	}, do: func() {
+		if a.connected {
+			askSwitch.Set(true)
+			return
+		}
+		chosenGPU.Set(defaultGPUForModel(a.gpu, m))
+		askWake.Set(true)
+	}}, s.Padding(3, 10), s.FontSize(12)).Label(a.follow(label))
+	a.confirmHere(b, askSwitch, question{title: func() string { return label() + "？" }, cost: a.switchCost,
 		yes: func() string { return "确认" + verb() }, do: func() { a.switchTo(m.ID) }})
+	a.wakeAndLoadHere(b, askWake, chosenGPU, m)
+}
+
+// wakeAndLoadHere opens a compact GPU selector popover for loading a model when no instance
+// is running yet. Confirming starts continuous grabbing and loads the model automatically.
+func (a *App) wakeAndLoadHere(anchor ui.Element, open *ui.Signal[bool], chosenGPU *ui.Signal[string], m Model) {
+	ui.Popover(anchor, open, func(ui.Element) {
+		ui.Column().Style(s.Width(332), s.Padding(14), s.Gap(10)).Children(func() {
+			words("唤醒并加载 "+m.Name, 14, pal.Text, s.FontWeight(650), s.Balance(true))
+			words("当前没有运行中的实例。选择要唤醒的 GPU，没有空闲时会自动持续抢卡，抢到并部署完服务端立即加载此模型。", 12, pal.Text2, s.Pretty(true))
+			ui.Column().Style(s.Gap(6)).Children(func() {
+				for _, g := range gpuChoiceList {
+					gpu := g
+					fits := gpuFitsModel(gpu.ID, m)
+					selected := func() bool { return chosenGPU.Get() == gpu.ID }
+					btn := ui.ButtonBase().Style(
+						s.Width(s.Fill), s.Padding(7, 10), s.Radius(9), s.BorderWidth(1),
+						s.Background(pal.Panel), s.BorderColor(pal.Border),
+						s.When(fits, s.Cursor(s.CursorPointer), s.Hover(s.Background(pal.Hover))),
+						s.When(selected, s.Background(pal.Accent.Alpha(0.14)), s.BorderColor(pal.Accent)),
+						s.When(!fits, s.Opacity(0.55)),
+						colorMotion,
+					).Disabled(!fits).Label("选择 " + gpu.ID).OnClick(func() {
+						if fits {
+							chosenGPU.Set(gpu.ID)
+						}
+					})
+					if !fits {
+						btn.Tooltip(fmt.Sprintf("该模型需至少 %.0f GB 显存，%s 只有 %s", m.MinVRAMGB, gpu.ID, gpu.VRAM))
+					}
+					btn.Children(func() {
+						ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+							words(gpu.ID, 13, pal.Text, s.FontWeight(650), s.MinWidth(42),
+								s.When(selected, s.TextColor(pal.Accent)))
+							words(fmt.Sprintf("%s · 约 %s CU/h", gpu.VRAM, gpu.CUPerHour), 12, pal.Text2, digits, s.Grow(1))
+							if !fits {
+								words(fmt.Sprintf("需 ≥%.0fG", m.MinVRAMGB), 11, pal.Warning, digits, s.NoWrap(true))
+							} else {
+								ui.Show(selected, func() {
+									words("已选", 11, pal.Accent, s.FontWeight(600), s.NoWrap(true))
+								})
+							}
+						})
+					})
+				}
+			})
+			ui.Row().Style(s.Gap(8), s.Justify(s.End), s.Margin(2, 0, 0, 0)).Children(func() {
+				a.button("取消", button{look: is(ghost), do: func() { open.Set(false) }}, s.Padding(5, 12))
+				a.button("确认唤醒并加载", button{
+					look: is(ink),
+					off: func() string {
+						if why := a.grabOff(); why != "" {
+							return why
+						}
+						if !gpuFitsModel(chosenGPU.Get(), m) {
+							return "所选 GPU 显存不足"
+						}
+						return ""
+					},
+					do: func() {
+						gpu := chosenGPU.Peek()
+						open.Set(false)
+						a.grabAndLoad(gpu, m.ID)
+					},
+				}, s.Padding(5, 14))
+			})
+		})
+	})
 }
 
 // ─── Page ─────────────────────────────────────────────────────────────────────

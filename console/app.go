@@ -141,6 +141,7 @@ type App struct {
 	logsAlert         bool
 	waking            bool
 	wakeGPU           string
+	wakeLoadModel     string // one-shot model slug chosen to load right after this wake/grab finishes
 	mcpStarting       bool      // a manual start of the local MCP is in flight
 	mcpStartErr       string    // why the last manual start failed; cleared by the next start or a success
 	wakeAt            time.Time // when the wake in flight began
@@ -1223,9 +1224,17 @@ func (a *App) startWake(grab *grabRun) {
 	args, limit := a.wakeArgs(gpu, grab != nil), 15*time.Minute
 	var started func(io.WriteCloser)
 	if grab == nil {
-		a.logf("开始唤醒 Colab %s 实例并部署服务端…", gpu)
+		if a.wakeLoadModel != "" {
+			a.logf("开始唤醒 Colab %s 实例，就绪后自动加载 %s…", gpu, a.modelName(a.wakeLoadModel))
+		} else {
+			a.logf("开始唤醒 Colab %s 实例并部署服务端…", gpu)
+		}
 	} else {
-		a.logf("开始抢 Colab %s：没有空闲机器就一直申请…", gpu)
+		if a.wakeLoadModel != "" {
+			a.logf("开始抢 Colab %s：没有空闲机器就一直申请，抢到后自动加载 %s…", gpu, a.modelName(a.wakeLoadModel))
+		} else {
+			a.logf("开始抢 Colab %s：没有空闲机器就一直申请…", gpu)
+		}
 		limit = grabLimit
 		started = func(in io.WriteCloser) { a.onMain(func() { grab.bridgeStarted(in) }) }
 	}
@@ -1297,7 +1306,7 @@ func (a *App) startWake(grab *grabRun) {
 		}
 		a.apply(func() {
 			g := a.grab
-			a.waking, a.grab = false, nil
+			a.waking, a.grab, a.wakeLoadModel = false, nil, ""
 			if !accountRequested || err != nil {
 				a.requestAccount()
 			}
