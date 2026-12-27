@@ -96,6 +96,7 @@ type App struct {
 
 	// live
 	page              string // "dashboard" | "connection"
+	categoryFilter    string // "" = all categories; otherwise matches effectiveCategory(m)
 	hiddenOpen        bool   // the rail's hidden-series disclosure is expanded
 	rail              *railLists
 	flyingGroup       string // group key elevated while gliding over sibling cards
@@ -125,7 +126,11 @@ type App struct {
 	remindSeen        int        // the last reminder passed on
 	serverHere        string     // the version of the server this console deploys
 	untilText         *ui.Signal[string]
+	idleText          *ui.Signal[string]
 	capText           *ui.Signal[string]
+	hw                hwRing
+	hwChartTab        *ui.Signal[int]
+	hwChartOpen       *ui.Signal[bool]
 	arrivals          arrivalForm // when compute units arrived, as being typed
 	askQuit           *ui.Signal[bool]
 	leaveAfterRelease bool // chosen on the way out
@@ -199,7 +204,7 @@ func newApp(p Paths) *App {
 		urlDraft: ui.NewSignal(""), authCode: ui.NewSignal(""), pickOpen: ui.NewSignal(false),
 		askRelease: ui.NewSignal(false), askSwitch: ui.NewSignal(false),
 		askUnload: ui.NewSignal(false), askCancelLoad: ui.NewSignal(false), askLogout: ui.NewSignal(false), add: newAddModel(),
-		untilText: ui.NewSignal(""), capText: ui.NewSignal(defaultCap), askQuit: ui.NewSignal(false)}
+		untilText: ui.NewSignal(""), idleText: ui.NewSignal(""), capText: ui.NewSignal(defaultCap), hwChartTab: ui.NewSignal(0), hwChartOpen: ui.NewSignal(true), askQuit: ui.NewSignal(false)}
 	m := a.set.Load()
 	a.serverURL = str(m, "colabServerURL", "")
 	a.tsURL.Set(str(m, "accessTailscaleURL", ""))
@@ -229,7 +234,7 @@ func newApp(p Paths) *App {
 	}
 	a.gcpProject.Set(str(m, "colabGcpProject", ""))
 	a.idleMin = int(num(m, "idleTimeoutMinutes", 30))
-	if !slices.Contains(idleChoices, a.idleMin) {
+	if a.idleMin < minIdleMinutes || a.idleMin > maxIdleMinutes {
 		a.idleMin = 30 // 0 was "off", which now belongs to one machine
 	}
 	a.keep = readKeep(p.Keep)
@@ -528,6 +533,7 @@ func (a *App) applyStatus(st *Status) {
 	a.status, a.connected, a.failures = st, true, 0
 	a.tokenStale = false
 	a.statusAt = a.now()
+	a.recordHWSample(st)
 	a.wakeErr = ""
 	a.syncList()
 	if len(st.Console) > 0 {
@@ -1839,6 +1845,69 @@ func (a *App) lists() *railLists {
 
 func (a *App) groups() []modelGroup        { return a.lists().all }
 func (a *App) visibleGroups() []modelGroup { return a.lists().visible }
+
+func effectiveCategory(m Model) string {
+	if c := strings.TrimSpace(m.Category); c != "" {
+		return c
+	}
+	if m.Engine == "comfyui" {
+		return "其他"
+	}
+	return "对话"
+}
+
+// modelCategories returns ["", cat1, cat2, ...] (where "" stands for 全部) when runners.json
+// defines at least two distinct categories; nil otherwise so uncategorized libraries show no filter bar.
+func (a *App) modelCategories() []string {
+	hasExplicit := false
+	for _, m := range a.catalog {
+		if strings.TrimSpace(m.Category) != "" {
+			hasExplicit = true
+			break
+		}
+	}
+	if !hasExplicit {
+		return nil
+	}
+	var cats []string
+	for _, m := range a.catalog {
+		c := effectiveCategory(m)
+		if !slices.Contains(cats, c) {
+			cats = append(cats, c)
+		}
+	}
+	if len(cats) < 2 {
+		return nil
+	}
+	return append([]string{""}, cats...)
+}
+
+func (a *App) setCategoryFilter(cat string) {
+	if a.categoryFilter == cat {
+		return
+	}
+	a.categoryFilter = cat
+	a.changed()
+}
+
+func (a *App) filteredSlots() []groupSlot {
+	r := a.lists()
+	filter := a.categoryFilter
+	if filter == "" {
+		return r.slots
+	}
+	cats := a.modelCategories()
+	if !slices.Contains(cats, filter) {
+		return r.slots
+	}
+	out := make([]groupSlot, 0, len(r.slots))
+	for i, g := range r.visible {
+		if slices.ContainsFunc(g.Models, func(m Model) bool { return effectiveCategory(m) == filter }) {
+			out = append(out, r.slots[i])
+		}
+	}
+	return out
+}
 
 func (a *App) hasHiddenInRail() bool {
 	r := a.lists()

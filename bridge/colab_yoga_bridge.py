@@ -2263,7 +2263,7 @@ def _bind_choice(endpoint: str) -> None:
         choice = None  # the time went by while there was no machine
     if choice is None:
         minutes = _setting("idleTimeoutMinutes")
-        choice = {"mode": "idle", "minutes": minutes if minutes in keep_policy.IDLE_MINUTES else keep_policy.DEFAULT_MINUTES}
+        choice = {"mode": "idle", "minutes": minutes if keep_policy.valid_idle_minutes(minutes) else keep_policy.DEFAULT_MINUTES}
     data["machines"] = {endpoint: {**choice, "set_at": now, "since": now}}
     data["next"] = None
     try:

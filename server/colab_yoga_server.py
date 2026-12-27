@@ -941,6 +941,7 @@ def _is_llm_8081(argv: List[str]) -> bool:
         return False
     name = os.path.basename(argv[0])
     return ((name == "llama-server" and "8081" in argv) or (name == "strata" and "--pack" in argv)
+            or (name == "basalt" and ("serve" in argv or "--config" in argv))
             or ("8081" in argv and any(arg.endswith("serve/server.py") for arg in argv))
             or ("8188" in argv and any(arg.endswith("ComfyUI/main.py") or arg == "main.py" for arg in argv)))
 
@@ -1008,22 +1009,27 @@ def _slot_decoded(slot: Dict[str, Any]) -> int:
         v = nt.get("n_decoded")
         if isinstance(v, (int, float)):
             return int(v)
-    v = slot.get("n_decoded")
-    return int(v) if isinstance(v, (int, float)) else 0
+    for key in ("n_decoded", "generated"):
+        v = slot.get(key)
+        if isinstance(v, (int, float)):
+            return int(v)
+    return 0
 
 
 def _is_strata_slots(slots: List[Any]) -> bool:
-    """True when /slots matches Strata's shape (n_prompt_tokens present, no n_past or id_task)."""
+    """True when /slots matches Strata's or Basalt's shape (lacks llama.cpp's id_task/n_past)."""
     return bool(slots) and all(
-        isinstance(s, dict) and "n_prompt_tokens" in s and "n_past" not in s and "id_task" not in s
+        isinstance(s, dict)
+        and ("n_prompt_tokens" in s or ("tok_s" in s and "generated" in s))
+        and "n_past" not in s and "id_task" not in s
         for s in slots
     )
 
 
 def _sample_strata_v1_status() -> Tuple[bool, List[str]]:
-    """Best-effort read of Strata's GET /v1/status activity counters (ignored on llama.cpp / errors)."""
+    """Best-effort read of Strata/Basalt GET /v1/status activity counters (ignored on llama.cpp / errors)."""
     try:
-        with _local_opener().open("http://127.0.0.1:8081/v1/status", timeout=1.5) as resp:
+        with _local_opener().open(_llama_8081_request("http://127.0.0.1:8081/v1/status"), timeout=1.5) as resp:
             if getattr(resp, "status", 200) != 200:
                 return False, []
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -1089,7 +1095,7 @@ def _sample_llama_8081_slots() -> bool:
                 continue
             slot_id = int(slot["id"]) if isinstance(slot.get("id"), (int, float)) else idx
             seen_slot_ids.add(slot_id)
-            if slot.get("speculative"):
+            if slot.get("speculative") or slot.get("draft_len") is not None or slot.get("drafts_offered"):
                 speculative = True
             if isinstance(slot.get("n_ctx"), (int, float)):
                 n_ctx = max(n_ctx, int(slot["n_ctx"]))
@@ -1105,37 +1111,45 @@ def _sample_llama_8081_slots() -> bool:
                 val = slot.get(key)
                 if val not in (None, ""):
                     stamps.append(str(val))
+            if slot.get("started") not in (None, ""):
+                stamps.append("started:" + str(slot["started"]))
 
             is_busy = bool(slot.get("is_processing"))
-            task_id = slot.get("id_task")
-            n_prompt = int(slot["n_prompt_tokens"]) if isinstance(slot.get("n_prompt_tokens"), (int, float)) else 0
-            n_proc = int(slot["n_prompt_tokens_processed"]) if isinstance(slot.get("n_prompt_tokens_processed"), (int, float)) else 0
-            n_cache = int(slot["n_prompt_tokens_cache"]) if isinstance(slot.get("n_prompt_tokens_cache"), (int, float)) else 0
+            task_id = slot.get("id_task") if slot.get("id_task") is not None else slot.get("started")
+            raw_prompt = slot.get("n_prompt_tokens") if isinstance(slot.get("n_prompt_tokens"), (int, float)) else slot.get("prompt_tokens")
+            raw_proc = slot.get("n_prompt_tokens_processed") if isinstance(slot.get("n_prompt_tokens_processed"), (int, float)) else slot.get("prefill_done")
+            raw_cache = slot.get("n_prompt_tokens_cache") if isinstance(slot.get("n_prompt_tokens_cache"), (int, float)) else slot.get("reused")
+            n_prompt = int(raw_prompt) if isinstance(raw_prompt, (int, float)) else 0
+            n_proc = int(raw_proc) if isinstance(raw_proc, (int, float)) else 0
+            n_cache = int(raw_cache) if isinstance(raw_cache, (int, float)) else 0
+            reported_tok_s = float(slot["tok_s"]) if isinstance(slot.get("tok_s"), (int, float)) else 0.0
 
             if is_busy:
                 busy += 1
-                if decoded > 0:
+                if decoded > 0 or reported_tok_s > 0 or slot.get("state") == "decoding":
                     any_generating = True
-                if n_prompt > 0 or decoded > 0:
-                    active_ctx_max = max(active_ctx_max, n_prompt + decoded)
+                ctx_val = int(slot["ctx_used"]) if isinstance(slot.get("ctx_used"), (int, float)) else (n_prompt + decoded)
+                if ctx_val > 0:
+                    active_ctx_max = max(active_ctx_max, ctx_val)
                 if n_prompt > 0:
                     prompt_total_sum += n_prompt
                     prompt_cache_sum += max(0, min(n_prompt, n_cache))
 
                 prev = _SLOT_PREV_SAMPLES.get(slot_id)
-                slot_dec_tps = 0.0
+                slot_dec_tps = reported_tok_s if reported_tok_s > 0 else 0.0
                 slot_pre_tps = 0.0
                 if prev is not None and prev.get("task_id") == task_id:
                     dt = mono_now - float(prev.get("mono_ts") or 0.0)
                     if dt >= 0.15:
                         d_dec = decoded - int(prev.get("decoded") or 0)
                         d_pre = n_proc - int(prev.get("n_proc") or 0)
-                        if d_dec > 0:
-                            slot_dec_tps = d_dec / dt
-                            any_generating = True
-                        elif decoded > 0 and dt < 3.5:
-                            # Hold last instant speed briefly across short pauses so UI does not flicker to 0.
-                            slot_dec_tps = float(prev.get("dec_tps") or 0.0)
+                        if slot_dec_tps <= 0:
+                            if d_dec > 0:
+                                slot_dec_tps = d_dec / dt
+                                any_generating = True
+                            elif decoded > 0 and dt < 3.5:
+                                # Hold last instant speed briefly across short pauses so UI does not flicker to 0.
+                                slot_dec_tps = float(prev.get("dec_tps") or 0.0)
                         if d_pre > 0 and decoded == 0:
                             slot_pre_tps = d_pre / dt
                 decode_tps_sum += slot_dec_tps
@@ -2030,7 +2044,7 @@ def _kill_llama_8081() -> None:
             os.killpg(pgid, signal.SIGTERM)
         except OSError:
             pass  # gone already
-    for pattern in ("llama-server.*8081", "serve/server.py.*8081", "strata.*--pack"):
+    for pattern in ("llama-server.*8081", "serve/server.py.*8081", "strata.*--pack", "basalt.*serve"):
         subprocess.run(["pkill", "-f", pattern], check=False)
     if not _llm_8081_gone_within(LLM_STOP_WAIT_S):
         print(f"[显存管理] :8081 上的推理服务 {LLM_STOP_WAIT_S:.0f} 秒内没有退出，强制结束", flush=True)
@@ -2186,7 +2200,7 @@ def _make_room_for(target_id: str, runners: Dict[str, Any], served_id: str) -> N
     for slug, m in others.items():
         for base in RAM_DISKS:
             _delete_tree(os.path.join(base, slug))
-        for dist_name in ("llama-dist", "strata-dist"):
+        for dist_name in ("llama-dist", "strata-dist", "basalt-dist"):
             old_dist, new_dist = os.path.join(m["root"], dist_name), os.path.join(target_root, dist_name)
             if os.path.isdir(old_dist) and not os.path.exists(new_dist):
                 _stop_if_cancelled()

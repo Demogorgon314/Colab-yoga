@@ -190,7 +190,26 @@ class SlotFingerprintTest(unittest.TestCase):
             mock_killpg.assert_called_once_with(42424, srv.signal.SIGTERM)
             self.assertFalse(os.path.exists(pgid_path))
             patterns = [c[-1] for c in calls]
-            self.assertEqual(patterns, ["llama-server.*8081", "serve/server.py.*8081", "strata.*--pack"])
+            self.assertEqual(patterns, ["llama-server.*8081", "serve/server.py.*8081", "strata.*--pack", "basalt.*serve"])
+
+    def test_sample_basalt_slots_reports_live_tok_s_cache_and_speculative(self):
+        reset_slot_state()
+        basalt_slots = [{
+            "id": 0, "n_ctx": 262144, "is_processing": True, "state": "decoding",
+            "tok_s": 584.2, "generated": 120, "prompt_tokens": 2000, "prefill_done": 2000,
+            "ctx_used": 2120, "reused": 1800, "draft_len": 3.5, "started": 1798300000.5,
+        }]
+        with mock.patch.object(srv, "_local_opener", return_value=FakeOpener({
+            "/slots": basalt_slots,
+            "/v1/status": {"service": "basalt", "activity": {"in_flight": 1, "requests": 5, "last_request_at": 1798300000}},
+        })):
+            active = srv._sample_llama_8081_slots()
+        self.assertTrue(active)
+        self.assertEqual(srv.LLM_8081_STATE["decode_tps"], 584.2)
+        self.assertEqual(srv.LLM_8081_STATE["phase"], "generating")
+        self.assertTrue(srv.LLM_8081_STATE["speculative"])
+        self.assertEqual(srv.LLM_8081_STATE["ctx_used_tokens"], 2120)
+        self.assertEqual(srv.LLM_8081_STATE["cache_hit_pct"], 90.0)
 
 
 class UptimeTest(unittest.TestCase):
@@ -2086,7 +2105,7 @@ class StopServerTest(LiveLlmTestCase):
             srv._kill_llama_8081()
         self.assertEqual(srv._llm_8081_pids(), [])
         kill.assert_not_called()
-        self.assertEqual([cmd[0] for cmd in self.killed], ["pkill"] * 3)
+        self.assertEqual([cmd[0] for cmd in self.killed], ["pkill"] * 4)
 
     def test_kills_what_does_not_end_by_itself(self):
         self.patch(srv, "LLM_STOP_WAIT_S", 0.1)

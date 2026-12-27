@@ -791,7 +791,16 @@ func formatTokenCount(tokens int) string {
 // ─── Hardware ─────────────────────────────────────────────────────────────────
 
 func (a *App) hardwareCard() {
-	card(3, "硬件与吞吐", "实时算力、显存、内存与磁盘占用；高负载或快满时变色", nil, func() {
+	card(3, "硬件与吞吐", "实时算力、显存、内存与磁盘占用；高负载或快满时变色", func() {
+		ui.Show(a.follow(func() bool { return a.reporting() && len(a.hw.samples) >= 2 }), func() {
+			a.button(a.follow(func() string {
+				if a.hwChartOpen.Get() {
+					return "收起趋势"
+				}
+				return "展开趋势"
+			}), button{look: is(ghost), do: func() { a.hwChartOpen.Set(!a.hwChartOpen.Get()) }}, smallButton)
+		})
+	}, func() {
 		ui.Row().Style(s.Wrap(true), s.GapX(28), s.GapY(14), s.Align(s.Start)).Children(func() {
 			ui.DynamicOn(a.follow(func() bool { return a.servedEngine() == "comfyui" }), func(isComfy bool) {
 				if isComfy {
@@ -865,6 +874,7 @@ func (a *App) hardwareCard() {
 			a.meter("系统内存", func(st *Status) (used, total float64) { return st.RAMUsed, st.RAMTotal })
 			a.meter("实例磁盘", func(st *Status) (used, total float64) { return st.DiskUsed, st.DiskTotal })
 		})
+		a.hwTrendPanel()
 	})
 }
 
@@ -1046,15 +1056,76 @@ func (a *App) apiDocMarkdown(baseURL, alias, engine string) string {
 		model = "<MODEL_ID>"
 	}
 	if engine == "comfyui" {
-		return fmt.Sprintf(`# ComfyUI & 视频生成 API 文档
+		id, _, _ := a.servedModel()
+		hasImage, hasVideo := false, false
+		if m := a.modelByID(id); m != nil {
+			joined := strings.ToLower(m.Category + " " + m.Name + " " + strings.Join(m.Tags, " "))
+			if strings.Contains(joined, "生图") || strings.Contains(joined, "文生图") || strings.Contains(joined, "图生图") || strings.Contains(joined, "工作台") || strings.Contains(joined, "image") {
+				hasImage = true
+			}
+			if strings.Contains(joined, "视频") || strings.Contains(joined, "工作台") || strings.Contains(joined, "video") {
+				hasVideo = true
+			}
+		}
+		if !hasImage && !hasVideo {
+			hasVideo = true
+		}
+		var b strings.Builder
+		title := "ComfyUI & 媒体生成 API 文档"
+		if hasImage && hasVideo {
+			title = "ComfyUI 图+视频一体化 API 文档"
+		} else if hasImage {
+			title = "ComfyUI 生图 & 修图 API 文档"
+		} else {
+			title = "ComfyUI & 视频生成 API 文档"
+		}
+		fmt.Fprintf(&b, `# %s
 
 - **服务地址**：`+"`%s`"+`
 - **模型标识**：`+"`%s`"+`
 - **鉴权方式**：`+"`Authorization: Bearer <YOUR_API_KEY>`"+`
 - **ComfyUI 网页端**：`+"`%s/`"+`（公网首次访问输入 API Key 解锁）
 - **在线文档**：`+"`%s/api-docs`"+`（Swagger：`+"`%s/docs`"+`）
+`, title, base, model, base, base, base)
+		sec := 1
+		if hasImage {
+			fmt.Fprintf(&b, `
+## %d. 文生图 & 图生图 API（OpenAI 兼容）
 
-## 1. 异步视频生成 API（v2 兼容）
+### 文生图 `+"`POST /v1/images/generations`"+`
+
+`+"```bash"+`
+curl -sS -X POST "%s/v1/images/generations" \
+  -H "Authorization: Bearer <YOUR_API_KEY>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "%s",
+    "prompt": "A cinematic portrait in warm golden hour sunlight, 85mm lens, shallow depth of field",
+    "size": "1024x1024",
+    "steps": 20,
+    "turbo": false,
+    "response_format": "url"
+  }'
+`+"```"+`
+
+### 图生图 / 多参考图编辑 `+"`POST /v1/images/edits`"+`
+
+支持 `+"`multipart/form-data`"+`（可传多张 `+"`image`"+`）或 JSON（`+"`images: [url_or_data_uri]`"+`）：
+
+`+"```bash"+`
+curl -sS -X POST "%s/v1/images/edits" \
+  -H "Authorization: Bearer <YOUR_API_KEY>" \
+  -F "model=%s" \
+  -F "prompt=Change the jacket to a vintage brown leather coat, keep face and lighting unchanged" \
+  -F "image=@input.png" \
+  -F "response_format=url"
+`+"```"+`
+`, sec, base, model, base, model)
+			sec++
+		}
+		if hasVideo {
+			fmt.Fprintf(&b, `
+## %d. 异步视频生成 API（v2 兼容）
 
 ### 创建任务 `+"`POST /v2/video_generation`"+`
 
@@ -1090,15 +1161,19 @@ curl -sS "%s/v2/query/video_generation/<task_id>" \
 curl -sS "%s/v2/query/video_generation?page_num=1&page_size=20" \
   -H "Authorization: Bearer <YOUR_API_KEY>"
 `+"```"+`
+`, sec, base, model, base, base)
+			sec++
+		}
+		fmt.Fprintf(&b, `
+## %d. ComfyUI 原生工作流透传
 
-## 2. ComfyUI 原生工作流透传
-
-同端口透传至内部 `+"`127.0.0.1:8188`"+`（同样支持 `+"`/comfy/...`"+` 前缀）：
+同端口透传至内部 `+"`127.0.0.1:8188`"+`（同样支持 `+"`/comfy/...`"+` 前缀，多任务由 ComfyUI 自动排队）：
 - `+"`GET /system_stats`"+` / `+"`GET /object_info`"+`
 - `+"`POST /upload/image`"+` / `+"`POST /prompt`"+`
 - `+"`GET /queue`"+` / `+"`GET /history/{prompt_id}`"+` / `+"`GET /view`"+`
 - `+"`WS /ws?clientId=...`"+`
-`, base, model, base, base, base, base, model, base, base)
+`, sec)
+		return b.String()
 	}
 	return fmt.Sprintf(`# OpenAI 兼容 API 文档
 

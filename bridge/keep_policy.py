@@ -19,6 +19,8 @@ import time
 import json_file
 
 IDLE_MINUTES = (15, 30, 60)
+MIN_IDLE_MINUTES = 5
+MAX_IDLE_MINUTES = 720
 DEFAULT_MINUTES = 30
 MAX_AHEAD_S = 7 * 24 * 3600  # an `until` further away than this is a mistake
 SERVER_GRACE_S = 20 * 60  # idle mode only: without the server nobody can tell whether it is used
@@ -50,13 +52,17 @@ def save(path: str, data: dict) -> None:
     json_file.replace(path, data, indent=1)
 
 
+def valid_idle_minutes(minutes) -> bool:
+    return isinstance(minutes, int) and not isinstance(minutes, bool) and MIN_IDLE_MINUTES <= minutes <= MAX_IDLE_MINUTES
+
+
 def choice(mode: str, now: float, minutes: int | None = None, until: float | None = None,
            cap_cu: float | None = None) -> dict:
     """A checked choice; ValueError says what is wrong with it, in the owner's language."""
     if mode == "idle":
         minutes = DEFAULT_MINUTES if minutes is None else minutes
-        if minutes not in IDLE_MINUTES:
-            raise ValueError("闲置时间只能是 15、30 或 60 分钟")
+        if not valid_idle_minutes(minutes):
+            raise ValueError(f"闲置时间需要在 {MIN_IDLE_MINUTES} 到 {MAX_IDLE_MINUTES} 分钟之间")
         return {"mode": "idle", "minutes": minutes, "set_at": now}
     if mode == "until":
         if until is None or not math.isfinite(until) or not now + 60 < until <= now + MAX_AHEAD_S:
@@ -76,7 +82,7 @@ def valid(c) -> bool:
     if not isinstance(c, dict):
         return False
     return (c.get("mode") == "hold" or (c.get("mode") == "until" and number(c.get("until")))
-            or (c.get("mode") == "idle" and c.get("minutes") in IDLE_MINUTES))
+            or (c.get("mode") == "idle" and valid_idle_minutes(c.get("minutes"))))
 
 
 def of(data: dict, endpoint: str) -> dict | None:
@@ -91,7 +97,8 @@ def adopted(vm_minutes, now: float) -> dict | None:
         return None
     if vm_minutes <= 0:
         return {"mode": "hold", "cap_cu": None, "set_at": now}
-    return {"mode": "idle", "minutes": min(IDLE_MINUTES, key=lambda m: (abs(m - vm_minutes), -m)), "set_at": now}
+    clamped = max(MIN_IDLE_MINUTES, min(MAX_IDLE_MINUTES, int(round(vm_minutes))))
+    return {"mode": "idle", "minutes": clamped, "set_at": now}
 
 
 def vm_minutes(c: dict) -> int:

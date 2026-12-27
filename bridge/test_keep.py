@@ -55,10 +55,14 @@ class DecideTests(unittest.TestCase):
 class ChoiceTests(unittest.TestCase):
     def test_only_what_makes_sense_is_taken(self) -> None:
         self.assertEqual(kp.choice("idle", NOW)["minutes"], 30)
+        self.assertEqual(kp.choice("idle", NOW, minutes=45)["minutes"], 45)
+        self.assertEqual(kp.choice("idle", NOW, minutes=120)["minutes"], 120)
+        self.assertEqual(kp.choice("idle", NOW, minutes=720)["minutes"], 720)
         self.assertEqual(kp.choice("hold", NOW, cap_cu=150)["cap_cu"], 150)
         self.assertIsNone(kp.choice("hold", NOW)["cap_cu"])
         self.assertEqual(kp.choice("until", NOW, until=NOW + 3600)["until"], NOW + 3600)
-        for args in ({"mode": "idle", "minutes": 0}, {"mode": "idle", "minutes": 31}, {"mode": "until"},
+        for args in ({"mode": "idle", "minutes": 0}, {"mode": "idle", "minutes": 4}, {"mode": "idle", "minutes": 721},
+                     {"mode": "idle", "minutes": True}, {"mode": "until"},
                      {"mode": "until", "until": NOW - 5}, {"mode": "until", "until": float("nan")},
                      {"mode": "until", "until": NOW * 1000}, {"mode": "hold", "cap_cu": 0}, {"mode": "hold", "cap_cu": -1},
                      {"mode": "hold", "cap_cu": float("inf")}, {"mode": "forever"}):
@@ -66,12 +70,17 @@ class ChoiceTests(unittest.TestCase):
                 kp.choice(now=NOW, **args)
 
     def test_a_stored_choice_that_says_nothing_usable_counts_as_none(self) -> None:
-        for c in (None, {}, "hold", {"mode": "idle"}, {"mode": "idle", "minutes": 7}, {"mode": "until", "until": "x"}, {"mode": "x"}):
+        for c in (None, {}, "hold", {"mode": "idle"}, {"mode": "idle", "minutes": 4}, {"mode": "idle", "minutes": 999},
+                  {"mode": "until", "until": "x"}, {"mode": "x"}):
             self.assertIsNone(kp.of({"machines": {"vm": c}}, "vm"), c)
+        self.assertEqual(kp.of({"machines": {"vm": {"mode": "idle", "minutes": 90}}}, "vm")["minutes"], 90)
 
     def test_a_machine_from_before_is_taken_as_it_was_set(self) -> None:
         self.assertEqual(kp.adopted(0, NOW)["mode"], "hold")
         self.assertEqual(kp.adopted(60, NOW)["minutes"], 60)
+        self.assertEqual(kp.adopted(90, NOW)["minutes"], 90)
+        self.assertEqual(kp.adopted(2, NOW)["minutes"], kp.MIN_IDLE_MINUTES)
+        self.assertEqual(kp.adopted(999, NOW)["minutes"], kp.MAX_IDLE_MINUTES)
         self.assertIsNone(kp.adopted(None, NOW))
 
     def test_the_file(self) -> None:

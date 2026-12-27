@@ -32,6 +32,8 @@ const (
 	keepHold  = "hold"
 
 	defaultCap     = "150"
+	minIdleMinutes = 5
+	maxIdleMinutes = 720
 	keeperRev      = 3 // the first keeper that records history (KEEPER_REV in the bridge)
 	backgroundFlag = "--background"
 )
@@ -300,9 +302,18 @@ func (a *App) keepText() string {
 
 var smallButton = s.Of(s.Padding(5, 14), s.FontSize(13))
 
+func parseIdleMinutes(text string) (int, bool) {
+	s := strings.TrimSpace(text)
+	if s == "" {
+		return 0, false
+	}
+	v, err := strconv.Atoi(s)
+	return v, err == nil && v >= minIdleMinutes && v <= maxIdleMinutes
+}
+
 func (a *App) keepIdlePanel() {
 	words("网页、API、Magpie 和 MCP 的对话都算在用。", 13, pal.Text3, s.Pretty(true))
-	ui.Row().Style(s.Gap(8), s.Wrap(true)).Children(func() {
+	ui.Row().Style(s.Gap(8), s.Wrap(true), s.Align(s.Center)).Children(func() {
 		for _, minutes := range idleChoices {
 			a.button(fmt.Sprintf("闲置 %d 分钟", minutes), button{off: func() string {
 				if c := a.kept(); c.Mode == keepIdle && c.Minutes == minutes {
@@ -311,6 +322,24 @@ func (a *App) keepIdlePanel() {
 				return ""
 			}, do: func() { a.setKeep(keepChoice{Mode: keepIdle, Minutes: minutes}) }}, smallButton)
 		}
+		set := func() {
+			if mins, ok := parseIdleMinutes(a.idleText.Peek()); ok {
+				a.setKeep(keepChoice{Mode: keepIdle, Minutes: mins})
+				a.idleText.Set("")
+			}
+		}
+		ui.TextInput(a.idleText).Placeholder("自定义").OnSubmit(a.on(set)).Style(field, s.Width(76)).Label("自定义闲置分钟数")
+		words("分钟", 13, pal.Text2, s.NoWrap(true))
+		a.button("设定", button{off: func() string {
+			mins, ok := parseIdleMinutes(a.idleText.Get())
+			if !ok {
+				return fmt.Sprintf("填 %d 到 %d 之间的整数分钟", minIdleMinutes, maxIdleMinutes)
+			}
+			if c := a.kept(); c.Mode == keepIdle && c.Minutes == mins {
+				return "现在就是这样"
+			}
+			return ""
+		}, do: set}, smallButton)
 	})
 }
 

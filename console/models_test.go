@@ -1225,3 +1225,37 @@ func TestComfyUIEngineShowsWebUIAndServiceAPI(t *testing.T) {
 		t.Errorf("Magpie should stay idle for comfyui engine: %+v", w)
 	}
 }
+
+func TestSidebarCategoryFilter(t *testing.T) {
+	a := fakeApp(t)
+	if cats := a.modelCategories(); len(cats) != 0 {
+		t.Fatalf("uncategorized catalog must not show filter pills: %v", cats)
+	}
+	a.catalog = append(a.catalog,
+		Model{ID: "img-1", Engine: "comfyui", Category: "生图", Name: "Image Studio Model", Alias: "Img-1", Tags: []string{"ComfyUI", "生图"}},
+		Model{ID: "vid-1", Engine: "comfyui", Category: "视频", Name: "Video Gen Model", Alias: "Vid-1", Tags: []string{"ComfyUI", "视频"}},
+	)
+	tt := show(t, a, 1440, 1000)
+	for _, want := range []string{"筛选 全部", "筛选 对话", "筛选 生图", "筛选 视频"} {
+		if !hasTextPart(tt, want) {
+			t.Fatalf("missing category pill %q; texts=%q", want, tt.Texts())
+		}
+	}
+	if err := tt.Click("筛选 生图"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !hasTextPart(tt, "Image Studio Model") {
+		t.Errorf("filtered rail should show 生图 model; texts=%q", tt.Texts())
+	}
+	if hasTextPart(tt, "Video Gen Model") {
+		t.Errorf("filtered rail should hide 视频 model; texts=%q", tt.Texts())
+	}
+	if err := tt.Click("筛选 全部"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !hasTextPart(tt, "Video Gen Model") {
+		t.Errorf("clearing filter should restore 视频 model; texts=%q", tt.Texts())
+	}
+}

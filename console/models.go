@@ -22,7 +22,8 @@ import (
 // Model is a colab_kernel LLM the console can run on :8081.
 type Model struct {
 	ID, Name, Alias string
-	Engine          string // "llamacpp" or "strata"; "" when omitted by older runners
+	Engine          string // "llamacpp", "strata", or "comfyui"; "" when omitted by older runners
+	Category        string // optional sidebar filter group from runners.json (e.g. "对话", "生图", "视频")
 	SizeGB          float64
 	MinVRAMGB       float64
 	HasAPIKey       bool
@@ -38,6 +39,7 @@ type Model struct {
 type Runner struct {
 	ID, Alias, Title string
 	Engine           string
+	Category         string
 	Name, Note, Base string
 	Tags             []string
 	SizeBytes        float64
@@ -147,6 +149,7 @@ func readRunners(path string) ([]Runner, error) {
 		var e struct {
 			Slug       string   `json:"slug"`
 			Engine     string   `json:"engine"`
+			Category   string   `json:"category"`
 			Alias      string   `json:"alias"`
 			Title      string   `json:"title"`
 			Name       string   `json:"name"`
@@ -163,7 +166,8 @@ func readRunners(path string) ([]Runner, error) {
 		if json.Unmarshal(raw, &e) != nil {
 			continue
 		}
-		r := Runner{ID: strings.TrimSpace(e.Slug), Engine: strings.TrimSpace(e.Engine), Alias: strings.TrimSpace(e.Alias), Title: e.Title,
+		r := Runner{ID: strings.TrimSpace(e.Slug), Engine: strings.TrimSpace(e.Engine), Category: strings.TrimSpace(e.Category),
+			Alias: strings.TrimSpace(e.Alias), Title: e.Title,
 			Name: strings.TrimSpace(e.Name), Note: e.Note, Base: strings.TrimSpace(e.Base), Tags: e.Tags,
 			MinVRAMMiB: e.MinVRAMMiB, HasAPIKey: apiKeyIn(e.Code) != "", FQDN: fqdnIn(e.Code), Added: e.Added}
 		if r.ID == "" {
@@ -186,7 +190,7 @@ func readRunners(path string) ([]Runner, error) {
 func catalogFrom(runners []Runner) []Model {
 	var out []Model
 	for _, r := range runners {
-		m := Model{ID: r.ID, Engine: r.Engine, Name: r.Name, Alias: r.Alias, SizeGB: r.SizeBytes / 1e9,
+		m := Model{ID: r.ID, Engine: r.Engine, Category: r.Category, Name: r.Name, Alias: r.Alias, SizeGB: r.SizeBytes / 1e9,
 			HasAPIKey: r.HasAPIKey, Tags: r.Tags, Note: r.Note, Base: r.Base, Added: r.Added}
 		if r.MinVRAMMiB > 0 {
 			m.MinVRAMGB = float64(r.MinVRAMMiB) / 1024

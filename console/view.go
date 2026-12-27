@@ -614,7 +614,28 @@ func (a *App) navList() {
 			})
 			a.manageButton()
 		})
-		ui.For(a.follow(func() []groupSlot { return a.lists().slots }), groupSlotKey, a.groupCard)
+		ui.Show(a.follow(func() bool { return len(a.modelCategories()) > 1 }), func() {
+			ui.Row().Style(s.Wrap(true), s.Gap(4), s.Margin(0, 0, 8, 2)).Children(func() {
+				ui.For(a.follow(a.modelCategories), func(c string) string { return c }, func(cat string) {
+					label := cat
+					if label == "" {
+						label = "全部"
+					}
+					active := a.follow(func() bool { return a.categoryFilter == cat })
+					ui.ButtonBase().Style(
+						s.Padding(3, 9), s.Radius(999), s.Cursor(s.CursorPointer), s.BorderWidth(1),
+						s.Background(pal.Raised.Alpha(0)), s.BorderColor(pal.Border),
+						s.Hover(s.Background(pal.Raised.Alpha(0.6)), s.BorderColor(pal.BorderStrong)),
+						s.When(active, s.Background(pal.Accent), s.BorderColor(pal.Accent)),
+						colorMotion,
+					).Label("筛选 " + label).OnClick(a.on(func() { a.setCategoryFilter(cat) })).Children(func() {
+						words(label, 11, pal.Text2, s.NoWrap(true),
+							s.When(active, s.TextColor(pal.AccentText), s.FontWeight(600)), colorMotion)
+					})
+				})
+			})
+		})
+		ui.For(a.follow(a.filteredSlots), groupSlotKey, a.groupCard)
 		a.hiddenTray()
 		ui.Show(a.follow(func() bool { return len(a.catalog) == 0 }), func() {
 			a.noModels()
