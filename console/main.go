@@ -19,6 +19,12 @@ import (
 //go:embed resources/tray.png
 var trayIcon []byte
 
+//go:embed resources/tray_template.png
+var trayTemplateIcon []byte
+
+//go:embed resources/tray_template_held.png
+var trayTemplateHeldIcon []byte
+
 func userHome() (string, error) { return os.UserHomeDir() }
 
 func main() {
@@ -120,19 +126,49 @@ func (a *App) makeAppMenu() {
 func (a *App) makeTray() {
 	state := a.trayState()
 	a.menu = a.newTrayMenu(state)
-	t, err := mygo.NewTray(mygo.TrayOptions{ID: "colab-yoga", Icon: trayIcon, ToolTip: a.trayTip(state.text), Menu: a.menu.snapshot()})
+	opts := mygo.TrayOptions{
+		ID:      "colab-yoga",
+		Icon:    trayIcon,
+		ToolTip: a.trayTip(state.text),
+		Menu:    a.menu.snapshot(),
+	}
+	if runtime.GOOS == "darwin" {
+		// Native macOS menu bar extra: monochrome template icon (single or dual-line Retina) + NSPopover flyout.
+		// Leave Menu nil so clicks reach OnClick instead of opening a legacy NSMenu.
+		opts.Icon = trayTemplateIcon
+		opts.IconIsTemplate = true
+		opts.MonospacedTitle = true
+		opts.Removable = true
+		opts.Title = ""
+		opts.Menu = nil
+	}
+	t, err := mygo.NewTray(opts)
 	if err != nil {
 		log.Printf("tray: %v", err)
 		return
 	}
 	a.tray = t
+	a.trayTitleNow = ""
+	if runtime.GOOS == "darwin" {
+		_ = t.SetIconSize(trayTemplateIcon, true, 18, 18)
+		a.makeTrayPopover()
+		t.OnClick(a.toggleTrayPopover)
+		t.OnRightClick(a.toggleTrayPopover)
+		t.OnAppearanceChange(func() { a.apply(func() {}) })
+		mygo.Theme.OnUpdated(func() { a.apply(func() {}) })
+	} else {
+		t.OnClick(a.showWindow)
+	}
 	// Windows keeps an icon after its owner exits unless it is removed while
 	// the native event loop is still running.
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		if a.trayPop != nil {
+			a.trayPop.Destroy()
+			a.trayPop = nil
+		}
 		t.Destroy()
 		a.tray = nil
 	})
-	t.OnClick(a.showWindow)
 	a.updateTray()
 }
 

@@ -101,11 +101,97 @@ var idleChoices = []int{15, 30, 60}
 // it is released, and the addresses of the ways in. The steps of a session (wake, load,
 // chat, release) are in the top bar and the account at the foot of the left rail.
 func (a *App) connectionPage() {
-	a.pageHeader("连接", is("云端实例、GPU 留多久、服务地址和接入地址。"))
+	a.pageHeader("连接", is("云端实例、GPU 留多久、状态栏显示、服务地址和接入地址。"))
 	a.runtimeCard()
 	a.keepCard()
+	a.trayDisplayCard()
 	a.serverCard()
 	a.urlsCard()
+}
+
+var trayModeOptions = []option{
+	{"双行监控", "上下两行实时数字"},
+	{"单行文字", "图标 + 单行指标"},
+	{"仅图标", "最简洁"},
+}
+var trayModeIDs = []string{trayModeDual, trayModeSingle, trayModeIcon}
+
+func (a *App) trayDisplayCard() {
+	card(3, "状态栏显示", "自定义 macOS 顶部菜单栏图标旁显示的实时指标（修改后立即生效）", nil, func() {
+		a.choice("状态栏显示模式", trayModeOptions, func() int {
+			if i := slices.Index(trayModeIDs, a.trayMode); i >= 0 {
+				return i
+			}
+			return 0
+		}, func(i int) {
+			a.setTrayDisplay(trayModeIDs[i], a.trayTop, a.trayBottom, a.trayHideIdle)
+		})
+
+		ui.Show(a.follow(func() bool { return a.trayMode != trayModeIcon }), func() {
+			ui.Column().Style(s.Gap(10), s.Margin(4, 0, 0, 0)).Children(func() {
+				a.trayMetricRow(a.follow(func() string {
+					if a.trayMode == trayModeSingle {
+						return "显示指标"
+					}
+					return "第一行（上）"
+				}), func() string { return a.trayTop }, func(id string) {
+					a.setTrayDisplay(a.trayMode, id, a.trayBottom, a.trayHideIdle)
+				})
+
+				ui.Show(a.follow(func() bool { return a.trayMode == trayModeDual }), func() {
+					a.trayMetricRow(is("第二行（下）"), func() string { return a.trayBottom }, func(id string) {
+						a.setTrayDisplay(a.trayMode, a.trayTop, id, a.trayHideIdle)
+					})
+				})
+
+				ui.Row().Style(s.Gap(12), s.Align(s.Center), s.Wrap(true)).Children(func() {
+					words("无运行实例时", 12, pal.Text3, s.NoWrap(true))
+					a.choice("空闲状态栏", []option{{name: "只留图标"}, {name: "继续显示"}}, func() int {
+						if a.trayHideIdle {
+							return 0
+						}
+						return 1
+					}, func(i int) {
+						a.setTrayDisplay(a.trayMode, a.trayTop, a.trayBottom, i == 0)
+					})
+				})
+			})
+		})
+
+		words(a.timed(func() string {
+			mode, top, bottom := a.trayLines()
+			switch mode {
+			case trayModeDual:
+				return fmt.Sprintf("当前状态栏显示：%s  /  %s", top, bottom)
+			case trayModeSingle:
+				return fmt.Sprintf("当前状态栏显示：%s", top)
+			default:
+				return "当前状态栏显示：仅图标（不占文字宽度）"
+			}
+		}), 12, pal.Text3, digits)
+	})
+}
+
+func (a *App) trayMetricRow(label func() string, current func() string, choose func(string)) {
+	ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Wrap(true)).Children(func() {
+		words(label, 12, pal.Text3, s.MinWidth(76), s.NoWrap(true))
+		ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
+			for _, opt := range trayMetricOptions {
+				o := opt
+				active := a.follow(func() bool { return current() == o.ID })
+				ui.ButtonBase().Style(
+					s.Padding(4, 11), s.Radius(999), s.BorderWidth(1), s.Cursor(s.CursorPointer),
+					s.Background(pal.Panel), s.BorderColor(pal.Border),
+					s.Hover(s.Background(pal.Hover)),
+					s.When(active, s.Background(pal.Ink), s.BorderColor(pal.Ink)),
+					colorMotion,
+				).Label(a.follow(func() string { return label() + " " + o.Label })).OnClick(a.on(func() { choose(o.ID) })).Children(func() {
+					words(o.Label, 12, pal.Text2, s.NoWrap(true),
+						s.When(active, s.TextColor(pal.InkText), s.FontWeight(600)))
+				})
+			}
+		})
+	})
 }
 
 // option is one of a choice: its name, and what there is to know of it, if anything.

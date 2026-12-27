@@ -45,10 +45,17 @@ type App struct {
 	clocks   map[int]func() bool
 	clockID  int
 	live     bool         // running under mygo (false in tests)
-	win      *mygo.Window // nil while only the tray icon shows
-	tray     *mygo.Tray
-	menu     trayMenu
-	trayHeld bool // the tray icon carries the mark of a machine held
+	win          *mygo.Window // nil while only the tray icon shows
+	tray         *mygo.Tray
+	trayPop      *mygo.Window // macOS native NSPopover flyout anchored to tray
+	menu         trayMenu
+	trayHeld      bool   // the tray icon carries the mark of a machine held
+	trayTitleNow  string // last macOS menu bar title sent to tray.SetTitle
+	trayRenderKey string // cache key for macOS dynamic template icon/title updates
+	trayMode      string // "dual" | "single" | "icon"
+	trayTop       string // top (or single) line metric id
+	trayBottom    string // bottom line metric id in dual mode
+	trayHideIdle  bool   // hide menu bar text when no instance is running
 	paths    Paths
 	set      *Settings
 	server   *Server
@@ -242,6 +249,13 @@ func newApp(p Paths) *App {
 	a.remindSeen = int(num(m, "reminderSeen", 0))
 	a.serverHere = serverVersionHere(p)
 	a.themeName = str(m, "consoleTheme", "dark")
+	a.trayMode = validTrayMode(str(m, "trayDisplayMode", trayModeDual))
+	a.trayTop = validTrayMetric(str(m, "trayLineTop", "tps"), "tps")
+	a.trayBottom = validTrayMetric(str(m, "trayLineBottom", "rate"), "rate")
+	a.trayHideIdle = true
+	if v, ok := m["trayHideWhenIdle"].(bool); ok {
+		a.trayHideIdle = v
+	}
 	a.ctxK = int(num(m, "contextLengthK", 256))
 	a.hfToken = str(m, "hfToken", "")
 	a.lastModel = str(m, "selectedModelID", "")

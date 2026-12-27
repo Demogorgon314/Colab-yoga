@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"runtime"
 
 	"github.com/egoist/mygo"
 )
@@ -107,6 +108,50 @@ func (a *App) updateTray() {
 		return
 	}
 	t := a.trayState()
+	if runtime.GOOS == "darwin" {
+		if t.text != a.menu.text {
+			a.menu.text = t.text
+			a.tray.SetToolTip(a.trayTip(t.text))
+		}
+		mode, top, bottom := a.trayLines()
+		key := fmt.Sprintf("%s|%s|%s|%v", mode, top, bottom, t.held)
+		if key != a.trayRenderKey {
+			a.trayRenderKey = key
+			a.trayHeld = t.held
+			switch mode {
+			case trayModeDual:
+				if a.trayTitleNow != "" {
+					a.trayTitleNow = ""
+					a.tray.SetTitle("")
+				}
+				pngBytes, wPt := renderDualTrayTemplate(top, bottom, t.held)
+				if err := a.tray.SetIconSize(pngBytes, true, wPt, 22); err != nil {
+					a.logf("托盘双行图标更新失败：%s", err)
+				}
+			case trayModeSingle:
+				icon := trayTemplateIcon
+				if t.held {
+					icon = trayTemplateHeldIcon
+				}
+				_ = a.tray.SetIconSize(icon, true, 18, 18)
+				if top != a.trayTitleNow {
+					a.trayTitleNow = top
+					a.tray.SetTitle(top)
+				}
+			default:
+				icon := trayTemplateIcon
+				if t.held {
+					icon = trayTemplateHeldIcon
+				}
+				_ = a.tray.SetIconSize(icon, true, 18, 18)
+				if a.trayTitleNow != "" {
+					a.trayTitleNow = ""
+					a.tray.SetTitle("")
+				}
+			}
+		}
+		return
+	}
 	for i, it := range a.menu.choices {
 		if checked := idleChoices[i] == t.idle; it.IsChecked() != checked {
 			it.SetChecked(checked)
