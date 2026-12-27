@@ -325,7 +325,11 @@ func (a *App) modelHeadline() headline {
 	case a.connected && len(a.catalog) == 0:
 		h.text, h.hint = "实例已就绪，还没有模型", "清单是空的。点左栏的「管理」添加，或把移除过的放回来；还没导出过清单就点「怎么导出」。"
 	case a.connected:
-		h.text, h.hint = "实例已就绪，还没有模型", "点顶栏的「加载模型」，默认选中上次用的那个，再点一次就开始。"
+		if a.status != nil && (strings.Contains(a.status.TaskMessage, "失败") || strings.Contains(a.status.TaskMessage, "错误") || strings.Contains(a.status.TaskMessage, "异常")) {
+			h.text, h.col, h.hint = "模型启动失败", pal.Danger, a.status.TaskMessage
+		} else {
+			h.text, h.hint = "实例已就绪，还没有模型", "点顶栏的「加载模型」，默认选中上次用的那个，再点一次就开始。"
+		}
 	case a.acct.Active > 0:
 		h.text, h.hint = "实例在计费，服务端没连上", "正在自动找回服务地址；找不回就点顶栏的「重新部署」，会复用这台机器。"
 	}

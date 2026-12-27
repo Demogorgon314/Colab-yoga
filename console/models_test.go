@@ -1306,4 +1306,25 @@ func TestModelLoadWithoutInstanceOpensWakeGrabAndAutoLoad(t *testing.T) {
 	if !hasTextPart(tt, "抢到后自动加载："+big.Name) {
 		t.Errorf("grab card should display pending auto-load model: %q", tt.Texts())
 	}
+
+	// Basalt models must require Blackwell (G4) both in the wake popover and when connected to L4.
+	basalt := Model{ID: "b1", Engine: "basalt", Name: "Muse Basalt", MinVRAMGB: 20}
+	if got := gpuFitReason("L4", basalt); got != "需 Blackwell (G4)" {
+		t.Errorf("basalt on L4 reason = %q, want 需 Blackwell (G4)", got)
+	}
+	if got := defaultGPUForModel("L4", basalt); got != "G4" {
+		t.Errorf("defaultGPUForModel(L4, basalt) = %q, want G4", got)
+	}
+	a2 := fakeApp(t)
+	a2.acct.Accel = "L4"
+	a2.status.GPUName = "NVIDIA L4"
+	a2.status.VRAMTotal = 22.5
+	if why := a2.modelVRAMOff(&basalt); !strings.Contains(why, "Blackwell") {
+		t.Errorf("modelVRAMOff for basalt on L4 = %q, want Blackwell error", why)
+	}
+	a2.status.LLM = &LLMServer{State: modelOff, Online: false}
+	a2.status.TaskMessage = "Muse 启动失败 (exit=1)，请查看实时控制台日志。"
+	if h := a2.modelHeadline(); h.text != "模型启动失败" || !strings.Contains(h.hint, "exit=1") {
+		t.Errorf("failed boot load should surface TaskMessage in headline: %+v", h)
+	}
 }

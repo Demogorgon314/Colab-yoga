@@ -439,10 +439,16 @@ func (a *App) pickRow(m Model) {
 	})
 }
 
-// modelVRAMOff reports why m does not fit the connected GPU's VRAM, or "" when it fits
-// (or no GPU VRAM has been observed yet).
+// modelVRAMOff reports why m does not fit the connected GPU's architecture or VRAM,
+// or "" when it fits (or no GPU details have been observed yet).
 func (a *App) modelVRAMOff(m *Model) string {
-	if !a.connected || a.status == nil || a.status.VRAMTotal <= 0 {
+	if !a.connected || a.status == nil {
+		return ""
+	}
+	if m != nil && strings.EqualFold(m.Engine, "basalt") && (a.status.GPUName != "" || a.acct.Accel != "") && !isBlackwellGPU(a.status.GPUName, a.acct.Accel) {
+		return "Basalt 引擎仅支持 Blackwell 显卡（请改用 G4）"
+	}
+	if a.status.VRAMTotal <= 0 {
 		return ""
 	}
 	return modelVRAMShortage(m, a.status.VRAMTotal)
@@ -1241,7 +1247,8 @@ func (a *App) wakeAndLoadHere(anchor ui.Element, open *ui.Signal[bool], chosenGP
 			ui.Column().Style(s.Gap(6)).Children(func() {
 				for _, g := range gpuChoiceList {
 					gpu := g
-					fits := gpuFitsModel(gpu.ID, m)
+					reason := gpuFitReason(gpu.ID, m)
+					fits := reason == ""
 					selected := func() bool { return chosenGPU.Get() == gpu.ID }
 					btn := ui.ButtonBase().Style(
 						s.Width(s.Fill), s.Padding(7, 10), s.Radius(9), s.BorderWidth(1),
@@ -1256,7 +1263,7 @@ func (a *App) wakeAndLoadHere(anchor ui.Element, open *ui.Signal[bool], chosenGP
 						}
 					})
 					if !fits {
-						btn.Tooltip(fmt.Sprintf("该模型需至少 %.0f GB 显存，%s 只有 %s", m.MinVRAMGB, gpu.ID, gpu.VRAM))
+						btn.Tooltip(fmt.Sprintf("%s 无法运行该模型：%s", gpu.ID, reason))
 					}
 					btn.Children(func() {
 						ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
@@ -1264,7 +1271,7 @@ func (a *App) wakeAndLoadHere(anchor ui.Element, open *ui.Signal[bool], chosenGP
 								s.When(selected, s.TextColor(pal.Accent)))
 							words(fmt.Sprintf("%s · 约 %s CU/h", gpu.VRAM, gpu.CUPerHour), 12, pal.Text2, digits, s.Grow(1))
 							if !fits {
-								words(fmt.Sprintf("需 ≥%.0fG", m.MinVRAMGB), 11, pal.Warning, digits, s.NoWrap(true))
+								words(reason, 11, pal.Warning, digits, s.NoWrap(true))
 							} else {
 								ui.Show(selected, func() {
 									words("已选", 11, pal.Accent, s.FontWeight(600), s.NoWrap(true))

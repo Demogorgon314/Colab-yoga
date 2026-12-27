@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -20,15 +21,31 @@ var gpuChoiceList = []gpuChoice{
 	{"G4", "96 GB", "10.1", 96},
 	{"H100", "80 GB", "18.0", 80},
 	{"A100", "40/80 GB", "5.3–8.9", 80},
-	{"L4", "24 GB", "1.5–1.7", 24},
+	{"L4", "24 GB", "1.5–1.7", 22.5},
 	{"T4", "16 GB", "1.1–1.3", 16},
 }
 
+func gpuFitReason(gpu string, m Model) string {
+	if strings.EqualFold(m.Engine, "basalt") && gpu != "G4" {
+		return "需 Blackwell (G4)"
+	}
+	if m.MinVRAMGB > 0 && gpuChoiceFor(gpu).MaxVRAMGB+0.5 < m.MinVRAMGB {
+		return fmt.Sprintf("需 ≥%.0fG", math.Ceil(m.MinVRAMGB))
+	}
+	return ""
+}
+
 func gpuFitsModel(gpu string, m Model) bool {
-	if m.MinVRAMGB <= 0 {
+	return gpuFitReason(gpu, m) == ""
+}
+
+func isBlackwellGPU(name, accel string) bool {
+	if strings.EqualFold(strings.TrimSpace(accel), "G4") {
 		return true
 	}
-	return gpuChoiceFor(gpu).MaxVRAMGB+0.5 >= m.MinVRAMGB
+	u := strings.ToUpper(name)
+	return strings.Contains(u, "BLACKWELL") || strings.Contains(u, "RTX PRO 6000") ||
+		strings.Contains(u, "RTX 50") || strings.Contains(u, "B100") || strings.Contains(u, "B200")
 }
 
 func defaultGPUForModel(preferred string, m Model) string {
